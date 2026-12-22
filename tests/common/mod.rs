@@ -6,8 +6,11 @@ use std::sync::Arc;
 
 use axum::Router;
 use tempfile::TempDir;
+
 use u_fanctl::config::ConfigStore;
-use u_fanctl::hardware::{CpuSensor, DiskDevice, DiskSensor, FanController};
+use u_fanctl::hardware::{
+    CpuSensor, DiskDevice, DiskSensor, FanController, FanWriteResult,
+};
 use u_fanctl::service::temperature::TemperatureService;
 use u_fanctl::{build_router, AppState};
 
@@ -34,8 +37,13 @@ impl FanController for FakeFan {
         self.valid.load(Ordering::SeqCst)
     }
 
-    fn set_speed(&self, percent: i32) {
+    fn set_speed(&self, percent: i32) -> FanWriteResult {
+        if !self.valid.load(Ordering::SeqCst) {
+            return FanWriteResult::Unavailable;
+        }
+
         self.speed.store(percent, Ordering::SeqCst);
+        FanWriteResult::Written
     }
 
     fn read_speed(&self) -> i32 {
@@ -79,9 +87,14 @@ pub fn fixture() -> Fixture {
 
 pub fn fixture_with_fan(valid: bool) -> Fixture {
     let directory = tempfile::tempdir().expect("创建临时目录");
-    let store =
-        Arc::new(ConfigStore::open(directory.path().join("config.json")).expect("打开配置"));
+
+    let store = Arc::new(
+        ConfigStore::open(directory.path().join("config.json"))
+            .expect("打开配置"),
+    );
+
     let fan = Arc::new(FakeFan::new(valid));
+
     let temperature = Arc::new(TemperatureService::new(
         store.clone(),
         Arc::new(FakeCpu),
@@ -89,9 +102,21 @@ pub fn fixture_with_fan(valid: bool) -> Fixture {
     ));
 
     let wwwroot = directory.path().join("wwwroot");
-    std::fs::create_dir_all(wwwroot.join("assets")).expect("创建静态目录");
-    std::fs::write(wwwroot.join("index.html"), "<html>u-fanctl</html>").expect("写入首页");
-    std::fs::write(wwwroot.join("assets").join("app.js"), "console.log(1)").expect("写入静态资源");
+
+    std::fs::create_dir_all(wwwroot.join("assets"))
+        .expect("创建静态目录");
+
+    std::fs::write(
+        wwwroot.join("index.html"),
+        "<html>u-fanctl</html>",
+    )
+    .expect("写入首页");
+
+    std::fs::write(
+        wwwroot.join("assets").join("app.js"),
+        "console.log(1)",
+    )
+    .expect("写入静态资源");
 
     let state = AppState {
         config: store,
