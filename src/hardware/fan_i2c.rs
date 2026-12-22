@@ -62,6 +62,11 @@ impl Default for I2cFan {
 
 impl FanController for I2cFan {
     fn try_initialize(&self) -> bool {
+        if !ALLOW_HARDWARE_WRITES {
+            info!("HAOS dry-run: skipping I2C initialization");
+            return true;
+        }
+
         let mut state = self.state.lock();
 
         if state.valid {
@@ -125,7 +130,11 @@ impl FanController for I2cFan {
         FanWriteResult::Failed
     }
 
-    fn read_speed(&self) -> i32 {
+        fn read_speed(&self) -> i32 {
+        if !ALLOW_HARDWARE_WRITES {
+            return -1;
+        }
+    
         let state = self.state.lock();
 
         if !state.valid {
@@ -142,6 +151,10 @@ impl FanController for I2cFan {
     }
 
     fn is_valid(&self) -> bool {
+        if !ALLOW_HARDWARE_WRITES {
+            return true;
+        }
+    
         self.state.lock().valid
     }
 }
