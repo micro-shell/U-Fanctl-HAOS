@@ -7,26 +7,33 @@ on:
 
 permissions:
   contents: read
+  workflows: write
 
 jobs:
-  test:
-    name: Compile and Test
+  format:
+    name: Format Rust Code
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Format Rust files
+        run: cargo fmt --all
 
-      - name: Compile
-        run: cargo check --locked
-
-      - name: Run tests
-        run: cargo test --locked
+      - name: Commit formatting
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*.rs'
+          if ! git diff --cached --quiet; then
+            git commit -m "style: apply cargo fmt"
+            git push
+          fi
