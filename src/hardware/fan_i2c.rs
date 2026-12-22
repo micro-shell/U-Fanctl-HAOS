@@ -13,6 +13,9 @@ use crate::hardware::FanController;
 const DEVICE_PATH: &str = "/dev/i2c-0";
 const ADDRESS: libc::c_ulong = 0x54;
 const PWM_REGISTER: u8 = 0xF0;
+// HAOS development safety lock.
+// Keep disabled until hardware validation is complete.
+const ALLOW_HARDWARE_WRITES: bool = false;
 const SMBUS_BYTE_DATA: u32 = 2;
 const I2C_SLAVE: libc::c_ulong = 0x0703;
 const I2C_SMBUS: libc::c_ulong = 0x0720;
@@ -88,8 +91,17 @@ impl FanController for I2cFan {
     }
 
     fn set_speed(&self, percent: i32) {
+        if !ALLOW_HARDWARE_WRITES {
+            info!(
+                requested_percent = percent,
+                "HAOS dry-run: PWM write blocked"
+            );
+            return;
+        }
+    
         let mut state = self.state.lock();
 
+        
         if !state.valid {
             return;
         }
