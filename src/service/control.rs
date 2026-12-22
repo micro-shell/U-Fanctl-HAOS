@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
+use tracing::{error, info, warn};
 
 use crate::config::model::AppConfig;
 use crate::domain::curve;
 use crate::domain::fan::{MAX_SPEED, MIN_SPEED};
 use crate::domain::temperature::Snapshot;
+use crate::hardware::FanWriteResult;
 use crate::state::AppState;
 
 const STARTUP_DELAY: Duration = Duration::from_secs(2);
@@ -63,6 +64,7 @@ impl SpeedHistory {
     }
 }
 
+// Tracks only the last confirmed command, not a proposed speed.
 struct SpeedGovernor {
     last: i32,
     last_at: Instant,
@@ -93,29 +95,23 @@ impl SpeedGovernor {
         }
 
         let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
-        if (speed - self.last).abs() > DEADBAND {
+        if !self.primed || (speed - self.last).abs() > DEADBAND {
             self.last = speed;
             self.last_at = now;
+            self.primed = true;
         }
     }
 
-    fn apply(&mut self, target: i32, now: Instant, critical: bool) -> Option<i32> {
+    // Pure proposal: never changes confirmed state.
+    fn propose(&self, target: i32, now: Instant, critical: bool) -> Option<i32> {
         let target = target.clamp(MIN_SPEED, MAX_SPEED);
 
         if !self.primed {
-            self.primed = true;
-            self.last = target;
-            self.last_at = now;
             return Some(target);
         }
 
         if critical {
-            if self.last == target {
-                return None;
-            }
-            self.last = target;
-            self.last_at = now;
-            return Some(target);
+            return (self.last != target).then_some(target);
         }
 
         let delta = target - self.last;
@@ -133,13 +129,17 @@ impl SpeedGovernor {
             (self.last - max_down).max(target)
         };
 
-        if next == self.last {
-            return None;
-        }
+        (next != self.last).then_some(next)
+    }
 
-        self.last = next;
+    fn commit(&mut self, speed: i32, now: Instant) {
+        self.last = speed.clamp(MIN_SPEED, MAX_SPEED);
         self.last_at = now;
-        Some(next)
+        self.primed = true;
+    }
+
+    fn invalidate(&mut self) {
+        self.primed = false;
     }
 }
 
@@ -162,28 +162,36 @@ pub fn next_speed_at(
         return None;
     }
 
-    if snapshot.control_temperature < 0.0 {
+    if !snapshot.control_temperature.is_finite()
+        || snapshot.control_temperature < 0.0
+    {
         history.reset();
         return Some(MAX_SPEED);
     }
 
-    let source = if snapshot.control_source == "disk" || snapshot.control_source == "max" {
+    let source = if snapshot.control_source == "disk"
+        || snapshot.control_source == "max"
+    {
         format!(
             "{}:{}",
-            snapshot.control_source, config.temperature.disk_device
+            snapshot.control_source,
+            config.temperature.disk_device
         )
     } else {
         snapshot.control_source.clone()
     };
 
-    let temperature = history.update(snapshot.control_temperature, &source, now);
-    let points = config.curve.domain_points();
+    let temperature =
+        history.update(snapshot.control_temperature, &source, now);
 
+    let points = config.curve.domain_points();
     Some(curve::evaluate(&points, temperature))
 }
 
 fn is_critical(config: &AppConfig, snapshot: &Snapshot) -> bool {
-    if snapshot.control_temperature < 0.0 {
+    if !snapshot.control_temperature.is_finite()
+        || snapshot.control_temperature < 0.0
+    {
         return true;
     }
 
@@ -218,19 +226,29 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         }
 
         let config = state.config.current();
-        let interval = Duration::from_secs(interval_seconds(config.temperature.interval));
+        let interval =
+            Duration::from_secs(interval_seconds(config.temperature.interval));
 
-        let was_valid = state.fan.is_valid();
-
-        if !was_valid && last_retry.elapsed() >= I2C_RETRY_INTERVAL {
+        if !state.fan.is_valid()
+            && last_retry.elapsed() >= I2C_RETRY_INTERVAL
+        {
             last_retry = Instant::now();
             let fan = state.fan.clone();
-            let _ = tokio::task::spawn_blocking(move || fan.try_initialize()).await;
+
+            let initialized =
+                tokio::task::spawn_blocking(move || fan.try_initialize())
+                    .await
+                    .unwrap_or(false);
+
+            if initialized {
+                governor.invalidate();
+            }
         }
 
         if !state.fan.is_valid() {
-            let retry_interval = interval.min(I2C_RETRY_INTERVAL);
-            if sleep_or_shutdown(retry_interval, &shutdown).await {
+            governor.invalidate();
+
+            if sleep_or_shutdown(interval, &shutdown).await {
                 break;
             }
             continue;
@@ -238,33 +256,56 @@ async fn run(state: AppState, shutdown: CancellationToken) {
 
         if config.control.manual {
             history.reset();
-            if !was_valid {
-                set_speed(&state, config.control.manual_speed).await;
+
+            let target = config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED);
+
+            if let Some(speed) =
+                governor.propose(target, Instant::now(), true)
+            {
+                let result = set_speed(&state, speed).await;
+                handle_result(&mut governor, speed, result);
             }
         } else {
             match read_snapshot(&state).await {
                 Some(snapshot) => {
-                    let current = read_speed(&state).await;
                     let now = Instant::now();
 
-                    if let Some(current) = current {
+                    // The readback is a command register value, NOT RPM.
+                    // Do not use it as independent proof of fan rotation.
+                    if let Some(current) = read_speed(&state).await {
                         governor.sync(current, now);
                     }
 
-                    if is_critical(&config, &snapshot) {
+                    let critical = is_critical(&config, &snapshot);
+
+                    let target = if critical {
                         history.reset();
-                        if let Some(speed) = governor.apply(MAX_SPEED, now, true) {
-                            set_speed(&state, speed).await;
-                        }
-                    } else if let Some(target) =
-                        next_speed_at(&config, &snapshot, &mut history, now)
+                        MAX_SPEED
+                    } else {
+                        next_speed_at(
+                            &config,
+                            &snapshot,
+                            &mut history,
+                            now,
+                        )
+                        .unwrap_or(MAX_SPEED)
+                    };
+
+                    if let Some(speed) =
+                        governor.propose(target, now, critical)
                     {
-                        if let Some(speed) = governor.apply(target, now, false) {
-                            set_speed(&state, speed).await;
-                        }
+                        let result = set_speed(&state, speed).await;
+                        handle_result(&mut governor, speed, result);
                     }
                 }
-                None => error!("读取温度失败"),
+                None => {
+                    error!("温度采集任务失败，进入安全控制请求");
+                    history.reset();
+
+                    let speed = MAX_SPEED;
+                    let result = set_speed(&state, speed).await;
+                    handle_result(&mut governor, speed, result);
+                }
             }
         }
 
@@ -274,24 +315,58 @@ async fn run(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-async fn sleep_or_shutdown(interval: Duration, shutdown: &CancellationToken) -> bool {
+fn handle_result(
+    governor: &mut SpeedGovernor,
+    speed: i32,
+    result: FanWriteResult,
+) {
+    match result {
+        FanWriteResult::Written => {
+            governor.commit(speed, Instant::now());
+        }
+        FanWriteResult::Simulated => {
+            info!(requested_speed = speed, "模拟调速，未写入硬件");
+        }
+        FanWriteResult::Failed => {
+            governor.invalidate();
+            warn!(requested_speed = speed, "I2C 写入失败，等待重试");
+        }
+        FanWriteResult::Unavailable => {
+            governor.invalidate();
+            warn!(requested_speed = speed, "风扇设备不可用");
+        }
+    }
+}
+
+async fn sleep_or_shutdown(
+    interval: Duration,
+    shutdown: &CancellationToken,
+) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(interval) => false,
         _ = shutdown.cancelled() => true,
     }
 }
 
-async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> StartupOutcome {
+async fn startup_sequence(
+    state: &AppState,
+    shutdown: &CancellationToken,
+) -> StartupOutcome {
     let fan = state.fan.clone();
-    let initialized = tokio::task::spawn_blocking(move || fan.try_initialize())
-        .await
-        .unwrap_or(false);
+
+    let initialized =
+        tokio::task::spawn_blocking(move || fan.try_initialize())
+            .await
+            .unwrap_or(false);
 
     if !initialized {
         return StartupOutcome::NotInitialized;
     }
 
-    set_speed(state, 100).await;
+    let result = set_speed(state, MAX_SPEED).await;
+    if result != FanWriteResult::Written {
+        warn!(?result, "启动安全速度未确认写入");
+    }
 
     tokio::select! {
         _ = tokio::time::sleep(STARTUP_DELAY) => {}
@@ -301,7 +376,10 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
     let control = state.config.current().control.clone();
 
     if control.manual {
-        set_speed(state, control.manual_speed).await;
+        let result = set_speed(state, control.manual_speed).await;
+        if result != FanWriteResult::Written {
+            warn!(?result, "启动手动速度未确认写入");
+        }
     }
 
     StartupOutcome::Ready
@@ -309,6 +387,7 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
 
 async fn read_snapshot(state: &AppState) -> Option<Snapshot> {
     let service = state.temperature.clone();
+
     tokio::task::spawn_blocking(move || service.read())
         .await
         .ok()
@@ -316,21 +395,27 @@ async fn read_snapshot(state: &AppState) -> Option<Snapshot> {
 
 async fn read_speed(state: &AppState) -> Option<i32> {
     let fan = state.fan.clone();
-    let speed = tokio::task::spawn_blocking(move || fan.read_speed())
-        .await
-        .ok()?;
+
+    let speed =
+        tokio::task::spawn_blocking(move || fan.read_speed())
+            .await
+            .ok()?;
 
     (speed >= 0).then_some(speed)
 }
 
-async fn set_speed(state: &AppState, percent: i32) {
+async fn set_speed(
+    state: &AppState,
+    percent: i32,
+) -> FanWriteResult {
     let fan: Arc<dyn crate::hardware::FanController> = state.fan.clone();
 
-    if tokio::task::spawn_blocking(move || fan.set_speed(percent))
-        .await
-        .is_err()
-    {
-        error!("风扇调速任务异常");
+    match tokio::task::spawn_blocking(move || fan.set_speed(percent)).await {
+        Ok(result) => result,
+        Err(err) => {
+            error!(?err, "风扇调速任务异常");
+            FanWriteResult::Failed
+        }
     }
 }
 
@@ -353,43 +438,93 @@ mod tests {
     }
 
     #[test]
-    fn governor_ignores_changes_within_deadband() {
-        let start = Instant::now();
-        let mut governor = SpeedGovernor::new_at(50, start);
+    fn governor_ignores_deadband() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(50, now);
 
         assert_eq!(
-            governor.apply(51, start + Duration::from_secs(1), false),
+            governor.propose(51, now + Duration::from_secs(1), false),
             None
         );
     }
 
     #[test]
     fn governor_limits_ramp() {
-        let start = Instant::now();
-        let mut governor = SpeedGovernor::new_at(50, start);
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+
+        let t1 = now + Duration::from_secs(1);
+        assert_eq!(governor.propose(100, t1, false), Some(60));
+        governor.commit(60, t1);
+
+        let t2 = now + Duration::from_secs(2);
+        assert_eq!(governor.propose(100, t2, false), Some(70));
+        governor.commit(70, t2);
+
+        let t3 = now + Duration::from_secs(3);
+        assert_eq!(governor.propose(5, t3, false), Some(65));
+    }
+
+    #[test]
+    fn failed_write_does_not_commit_speed() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(50, now);
 
         assert_eq!(
-            governor.apply(100, start + Duration::from_secs(1), false),
+            governor.propose(80, now + Duration::from_secs(1), false),
             Some(60)
         );
+
+        assert_eq!(governor.last, 50);
+    }
+
+    #[test]
+    fn simulated_write_does_not_commit_speed() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+
+        handle_result(&mut governor, 60, FanWriteResult::Simulated);
+
+        assert_eq!(governor.last, 50);
+    }
+
+    #[test]
+    fn successful_write_commits_speed() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+
+        handle_result(&mut governor, 60, FanWriteResult::Written);
+
+        assert_eq!(governor.last, 60);
+    }
+
+    #[test]
+    fn critical_bypasses_ramp_limit() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(50, now);
+
         assert_eq!(
-            governor.apply(100, start + Duration::from_secs(2), false),
-            Some(70)
-        );
-        assert_eq!(
-            governor.apply(5, start + Duration::from_secs(3), false),
-            Some(65)
+            governor.propose(
+                MAX_SPEED,
+                now + Duration::from_millis(1),
+                true
+            ),
+            Some(100)
         );
     }
 
     #[test]
-    fn governor_bypasses_limit_when_critical() {
-        let start = Instant::now();
-        let mut governor = SpeedGovernor::new_at(50, start);
+    fn invalid_temperature_requests_full_speed() {
+        let mut history = SpeedHistory::default();
 
         assert_eq!(
-            governor.apply(100, start + Duration::from_millis(1), true),
-            Some(100)
+            next_speed(&config(), &snapshot(-1.0), &mut history),
+            Some(MAX_SPEED)
+        );
+
+        assert_eq!(
+            next_speed(&config(), &snapshot(f64::NAN), &mut history),
+            Some(MAX_SPEED)
         );
     }
 
