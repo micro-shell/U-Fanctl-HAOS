@@ -48,9 +48,6 @@ fn dry_run_never_reports_a_confirmed_write() {
     let fan = I2cFan::new();
 
     for percent in [0, 5, 20, 50, 80, 100] {
-        assert_ne!(
-            fan.set_speed(percent),
-            FanWriteResult::Written
-        );
+        assert_ne!(fan.set_speed(percent), FanWriteResult::Written);
     }
 }
