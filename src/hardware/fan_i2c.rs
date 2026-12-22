@@ -130,26 +130,26 @@ impl FanController for I2cFan {
         FanWriteResult::Failed
     }
 
-        fn read_speed(&self) -> i32 {
+    fn read_speed(&self) -> i32 {
         if !ALLOW_HARDWARE_WRITES {
             return -1;
         }
     
         let state = self.state.lock();
-
+    
         if !state.valid {
             return -1;
         }
-
+    
         let mut buffer = [0u8; 1];
-
+    
         if !transfer(&state, SMBUS_READ, &mut buffer) {
             return -1;
         }
-
+    
         fan::byte_to_percent(buffer[0])
     }
-
+    
     fn is_valid(&self) -> bool {
         if !ALLOW_HARDWARE_WRITES {
             return true;
