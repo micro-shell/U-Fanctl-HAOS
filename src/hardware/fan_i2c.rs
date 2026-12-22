@@ -13,9 +13,10 @@ use crate::hardware::{FanController, FanWriteResult};
 const DEVICE_PATH: &str = "/dev/i2c-0";
 const ADDRESS: libc::c_ulong = 0x54;
 const PWM_REGISTER: u8 = 0xF0;
-// HAOS development safety lock.
-// Keep disabled until hardware validation is complete.
+
+// HAOS safety lock. Do not enable hardware writes yet.
 const ALLOW_HARDWARE_WRITES: bool = false;
+
 const SMBUS_BYTE_DATA: u32 = 2;
 const I2C_SLAVE: libc::c_ulong = 0x0703;
 const I2C_SMBUS: libc::c_ulong = 0x0720;
@@ -134,27 +135,27 @@ impl FanController for I2cFan {
         if !ALLOW_HARDWARE_WRITES {
             return -1;
         }
-    
+
         let state = self.state.lock();
-    
+
         if !state.valid {
             return -1;
         }
-    
+
         let mut buffer = [0u8; 1];
-    
+
         if !transfer(&state, SMBUS_READ, &mut buffer) {
             return -1;
         }
-    
+
         fan::byte_to_percent(buffer[0])
     }
-    
+
     fn is_valid(&self) -> bool {
         if !ALLOW_HARDWARE_WRITES {
             return true;
         }
-    
+
         self.state.lock().valid
     }
 }
@@ -171,30 +172,31 @@ fn transfer(state: &FanState, direction: u8, buffer: &mut [u8; 1]) -> bool {
         data: buffer.as_mut_ptr(),
     };
 
-    // SAFETY: 结构体布局与内核 i2c_smbus_ioctl_data 一致，data 指向栈上单字节缓冲
+    // SAFETY: The ioctl structure matches the Linux SMBus ABI.
+    // The data pointer references a valid one-byte stack buffer.
     unsafe { libc::ioctl(handle.as_raw_fd(), I2C_SMBUS as _, &mut data) >= 0 }
 }
 
 fn open_device() -> Option<OwnedFd> {
     let path = CString::new(DEVICE_PATH).ok()?;
 
-    // SAFETY: path 是合法的以 NUL 结尾的 C 字符串
+    // SAFETY: path is a valid NUL-terminated C string.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
 
     if fd < 0 {
         None
     } else {
-        // SAFETY: fd 由 open 返回且有效
+        // SAFETY: fd is a valid descriptor returned by open().
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
 
 fn ioctl_slave(fd: std::os::fd::RawFd, address: libc::c_ulong) -> bool {
-    // SAFETY: I2C_SLAVE 的第三个参数是 unsigned long 类型的从地址
+    // SAFETY: I2C_SLAVE expects the slave address as an unsigned long.
     unsafe { libc::ioctl(fd, I2C_SLAVE as _, address) >= 0 }
 }
 
 fn errno() -> i32 {
-    // SAFETY: __errno_location 返回当前线程 errno 的有效指针
+    // SAFETY: __errno_location returns the current thread's errno pointer.
     unsafe { *libc::__errno_location() }
 }
