@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use crate::domain::fan;
-use crate::hardware::FanController;
+use crate::hardware::{FanController, FanWriteResult};
 
 const DEVICE_PATH: &str = "/dev/i2c-0";
 const ADDRESS: libc::c_ulong = 0x54;
@@ -90,37 +90,39 @@ impl FanController for I2cFan {
         true
     }
 
-    fn set_speed(&self, percent: i32) {
+    fn set_speed(&self, percent: i32) -> FanWriteResult {
         if !ALLOW_HARDWARE_WRITES {
             info!(
                 requested_percent = percent,
                 "HAOS dry-run: PWM write blocked"
             );
-            return;
+            return FanWriteResult::Simulated;
         }
     
         let mut state = self.state.lock();
-
-        
+    
         if !state.valid {
-            return;
+            return FanWriteResult::Unavailable;
         }
-
+    
         let value = fan::percent_to_byte(percent);
-
+    
         if transfer(&state, SMBUS_WRITE, &mut [value]) {
             state.last_warn = None;
-            return;
+            return FanWriteResult::Written;
         }
-
+    
         let now = Instant::now();
-        if state
-            .last_warn
-            .map_or(true, |last| now.duration_since(last) >= WARN_INTERVAL)
-        {
+    
+        if state.last_warn.map_or(
+            true,
+            |last| now.duration_since(last) >= WARN_INTERVAL,
+        ) {
             warn!(errno = errno(), "写入风扇转速失败");
             state.last_warn = Some(now);
         }
+    
+        FanWriteResult::Failed
     }
 
     fn read_speed(&self) -> i32 {
