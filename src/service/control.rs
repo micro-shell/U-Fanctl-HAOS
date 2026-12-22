@@ -162,36 +162,28 @@ pub fn next_speed_at(
         return None;
     }
 
-    if !snapshot.control_temperature.is_finite()
-        || snapshot.control_temperature < 0.0
-    {
+    if !snapshot.control_temperature.is_finite() || snapshot.control_temperature < 0.0 {
         history.reset();
         return Some(MAX_SPEED);
     }
 
-    let source = if snapshot.control_source == "disk"
-        || snapshot.control_source == "max"
-    {
+    let source = if snapshot.control_source == "disk" || snapshot.control_source == "max" {
         format!(
             "{}:{}",
-            snapshot.control_source,
-            config.temperature.disk_device
+            snapshot.control_source, config.temperature.disk_device
         )
     } else {
         snapshot.control_source.clone()
     };
 
-    let temperature =
-        history.update(snapshot.control_temperature, &source, now);
+    let temperature = history.update(snapshot.control_temperature, &source, now);
 
     let points = config.curve.domain_points();
     Some(curve::evaluate(&points, temperature))
 }
 
 fn is_critical(config: &AppConfig, snapshot: &Snapshot) -> bool {
-    if !snapshot.control_temperature.is_finite()
-        || snapshot.control_temperature < 0.0
-    {
+    if !snapshot.control_temperature.is_finite() || snapshot.control_temperature < 0.0 {
         return true;
     }
 
@@ -226,19 +218,15 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         }
 
         let config = state.config.current();
-        let interval =
-            Duration::from_secs(interval_seconds(config.temperature.interval));
+        let interval = Duration::from_secs(interval_seconds(config.temperature.interval));
 
-        if !state.fan.is_valid()
-            && last_retry.elapsed() >= I2C_RETRY_INTERVAL
-        {
+        if !state.fan.is_valid() && last_retry.elapsed() >= I2C_RETRY_INTERVAL {
             last_retry = Instant::now();
             let fan = state.fan.clone();
 
-            let initialized =
-                tokio::task::spawn_blocking(move || fan.try_initialize())
-                    .await
-                    .unwrap_or(false);
+            let initialized = tokio::task::spawn_blocking(move || fan.try_initialize())
+                .await
+                .unwrap_or(false);
 
             if initialized {
                 governor.invalidate();
@@ -259,9 +247,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
 
             let target = config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED);
 
-            if let Some(speed) =
-                governor.propose(target, Instant::now(), true)
-            {
+            if let Some(speed) = governor.propose(target, Instant::now(), true) {
                 let result = set_speed(&state, speed).await;
                 handle_result(&mut governor, speed, result);
             }
@@ -282,18 +268,10 @@ async fn run(state: AppState, shutdown: CancellationToken) {
                         history.reset();
                         MAX_SPEED
                     } else {
-                        next_speed_at(
-                            &config,
-                            &snapshot,
-                            &mut history,
-                            now,
-                        )
-                        .unwrap_or(MAX_SPEED)
+                        next_speed_at(&config, &snapshot, &mut history, now).unwrap_or(MAX_SPEED)
                     };
 
-                    if let Some(speed) =
-                        governor.propose(target, now, critical)
-                    {
+                    if let Some(speed) = governor.propose(target, now, critical) {
                         let result = set_speed(&state, speed).await;
                         handle_result(&mut governor, speed, result);
                     }
@@ -315,11 +293,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-fn handle_result(
-    governor: &mut SpeedGovernor,
-    speed: i32,
-    result: FanWriteResult,
-) {
+fn handle_result(governor: &mut SpeedGovernor, speed: i32, result: FanWriteResult) {
     match result {
         FanWriteResult::Written => {
             governor.commit(speed, Instant::now());
@@ -338,26 +312,19 @@ fn handle_result(
     }
 }
 
-async fn sleep_or_shutdown(
-    interval: Duration,
-    shutdown: &CancellationToken,
-) -> bool {
+async fn sleep_or_shutdown(interval: Duration, shutdown: &CancellationToken) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(interval) => false,
         _ = shutdown.cancelled() => true,
     }
 }
 
-async fn startup_sequence(
-    state: &AppState,
-    shutdown: &CancellationToken,
-) -> StartupOutcome {
+async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> StartupOutcome {
     let fan = state.fan.clone();
 
-    let initialized =
-        tokio::task::spawn_blocking(move || fan.try_initialize())
-            .await
-            .unwrap_or(false);
+    let initialized = tokio::task::spawn_blocking(move || fan.try_initialize())
+        .await
+        .unwrap_or(false);
 
     if !initialized {
         return StartupOutcome::NotInitialized;
@@ -396,18 +363,14 @@ async fn read_snapshot(state: &AppState) -> Option<Snapshot> {
 async fn read_speed(state: &AppState) -> Option<i32> {
     let fan = state.fan.clone();
 
-    let speed =
-        tokio::task::spawn_blocking(move || fan.read_speed())
-            .await
-            .ok()?;
+    let speed = tokio::task::spawn_blocking(move || fan.read_speed())
+        .await
+        .ok()?;
 
     (speed >= 0).then_some(speed)
 }
 
-async fn set_speed(
-    state: &AppState,
-    percent: i32,
-) -> FanWriteResult {
+async fn set_speed(state: &AppState, percent: i32) -> FanWriteResult {
     let fan: Arc<dyn crate::hardware::FanController> = state.fan.clone();
 
     match tokio::task::spawn_blocking(move || fan.set_speed(percent)).await {
@@ -504,11 +467,7 @@ mod tests {
         let governor = SpeedGovernor::new_at(50, now);
 
         assert_eq!(
-            governor.propose(
-                MAX_SPEED,
-                now + Duration::from_millis(1),
-                true
-            ),
+            governor.propose(MAX_SPEED, now + Duration::from_millis(1), true),
             Some(100)
         );
     }

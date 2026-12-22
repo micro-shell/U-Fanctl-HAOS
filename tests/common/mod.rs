@@ -8,9 +8,7 @@ use axum::Router;
 use tempfile::TempDir;
 
 use u_fanctl::config::ConfigStore;
-use u_fanctl::hardware::{
-    CpuSensor, DiskDevice, DiskSensor, FanController, FanWriteResult,
-};
+use u_fanctl::hardware::{CpuSensor, DiskDevice, DiskSensor, FanController, FanWriteResult};
 use u_fanctl::service::temperature::TemperatureService;
 use u_fanctl::{build_router, AppState};
 
@@ -88,10 +86,8 @@ pub fn fixture() -> Fixture {
 pub fn fixture_with_fan(valid: bool) -> Fixture {
     let directory = tempfile::tempdir().expect("创建临时目录");
 
-    let store = Arc::new(
-        ConfigStore::open(directory.path().join("config.json"))
-            .expect("打开配置"),
-    );
+    let store =
+        Arc::new(ConfigStore::open(directory.path().join("config.json")).expect("打开配置"));
 
     let fan = Arc::new(FakeFan::new(valid));
 
@@ -103,20 +99,11 @@ pub fn fixture_with_fan(valid: bool) -> Fixture {
 
     let wwwroot = directory.path().join("wwwroot");
 
-    std::fs::create_dir_all(wwwroot.join("assets"))
-        .expect("创建静态目录");
+    std::fs::create_dir_all(wwwroot.join("assets")).expect("创建静态目录");
 
-    std::fs::write(
-        wwwroot.join("index.html"),
-        "<html>u-fanctl</html>",
-    )
-    .expect("写入首页");
+    std::fs::write(wwwroot.join("index.html"), "<html>u-fanctl</html>").expect("写入首页");
 
-    std::fs::write(
-        wwwroot.join("assets").join("app.js"),
-        "console.log(1)",
-    )
-    .expect("写入静态资源");
+    std::fs::write(wwwroot.join("assets").join("app.js"), "console.log(1)").expect("写入静态资源");
 
     let state = AppState {
         config: store,

@@ -98,30 +98,30 @@ impl FanController for I2cFan {
             );
             return FanWriteResult::Simulated;
         }
-    
+
         let mut state = self.state.lock();
-    
+
         if !state.valid {
             return FanWriteResult::Unavailable;
         }
-    
+
         let value = fan::percent_to_byte(percent);
-    
+
         if transfer(&state, SMBUS_WRITE, &mut [value]) {
             state.last_warn = None;
             return FanWriteResult::Written;
         }
-    
+
         let now = Instant::now();
-    
-        if state.last_warn.map_or(
-            true,
-            |last| now.duration_since(last) >= WARN_INTERVAL,
-        ) {
+
+        if state
+            .last_warn
+            .map_or(true, |last| now.duration_since(last) >= WARN_INTERVAL)
+        {
             warn!(errno = errno(), "写入风扇转速失败");
             state.last_warn = Some(now);
         }
-    
+
         FanWriteResult::Failed
     }
 
