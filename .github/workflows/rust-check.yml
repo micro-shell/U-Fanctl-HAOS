@@ -6,33 +6,36 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  format:
-    name: Format Rust Code
+  test:
+    name: Format, Compile and Test
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-        with:
-          persist-credentials: true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
-      - name: Format Rust files
+      - name: Format Rust code
         run: cargo fmt --all
 
-      - name: Commit formatting
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- '*.rs'
-          if ! git diff --cached --quiet; then
-            git commit -m "style: apply cargo fmt"
-            git push
-          fi
+      - name: Upload formatted files
+        uses: actions/upload-artifact@v4
+        with:
+          name: formatted-rust-source
+          path: |
+            src/
+            tests/
+          retention-days: 7
+
+      - name: Compile
+        run: cargo check --locked
+
+      - name: Run tests
+        run: cargo test --locked
