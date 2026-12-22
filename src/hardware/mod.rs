@@ -28,6 +28,14 @@ pub enum FanWriteResult {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanWriteResult {
+    Simulated,
+    Written,
+    Failed,
+    Unavailable,
+}
+
 pub trait FanController: Send + Sync {
     fn try_initialize(&self) -> bool;
     fn set_speed(&self, percent: i32) -> FanWriteResult;
