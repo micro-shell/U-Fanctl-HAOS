@@ -20,9 +20,17 @@ pub struct DiskDevice {
     pub size_bytes: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanWriteResult {
+    Simulated,
+    Written,
+    Failed,
+    Unavailable,
+}
+
 pub trait FanController: Send + Sync {
     fn try_initialize(&self) -> bool;
-    fn set_speed(&self, percent: i32);
+    fn set_speed(&self, percent: i32) -> FanWriteResult;
     fn read_speed(&self) -> i32;
     fn is_valid(&self) -> bool;
 }
