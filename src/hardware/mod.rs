@@ -95,10 +95,32 @@ impl DiskSensor for SysfsDiskSensor {
 }
 
 fn read_temperature_status(device: &DiskDevice) -> DiskTemperatureStatus {
+    read_temperature_status_with(
+        device,
+        disk_ata::power_state,
+        disk_hwmon::read_temperature,
+        disk_nvme::read_temperature,
+        disk_ata::read_smart_temperature,
+    )
+}
+
+fn read_temperature_status_with<P, H, N, S>(
+    device: &DiskDevice,
+    power_state: P,
+    hwmon: H,
+    nvme: N,
+    smart: S,
+) -> DiskTemperatureStatus
+where
+    P: Fn(&Path) -> DiskPowerState,
+    H: Fn(&str) -> Option<f64>,
+    N: Fn(&str) -> Option<f64>,
+    S: Fn(&Path) -> Option<f64>,
+{
     let is_ata = disk_ata::is_ata(&device.name);
 
     if is_ata {
-        match disk_ata::power_state(Path::new(&device.device)) {
+        match power_state(Path::new(&device.device)) {
             DiskPowerState::Awake => {}
             DiskPowerState::Sleeping => {
                 debug!(
@@ -117,12 +139,12 @@ fn read_temperature_status(device: &DiskDevice) -> DiskTemperatureStatus {
         }
     }
 
-    let temperature = if let Some(value) = disk_hwmon::read_temperature(&device.name) {
+    let temperature = if let Some(value) = hwmon(&device.name) {
         Some(value)
     } else if disk_nvme::is_nvme(&device.name) {
-        disk_nvme::read_temperature(&device.name)
+        nvme(&device.name)
     } else if is_ata {
-        disk_ata::read_smart_temperature(Path::new(&device.device))
+        smart(Path::new(&device.device))
     } else {
         None
     };
@@ -136,5 +158,133 @@ fn read_temperature_status(device: &DiskDevice) -> DiskTemperatureStatus {
             );
             DiskTemperatureStatus::Unavailable
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn ata_disk() -> DiskDevice {
+        DiskDevice {
+            name: "sda".to_string(),
+            device: "/dev/sda".to_string(),
+            model: "Mock ATA".to_string(),
+            serial: "MOCK".to_string(),
+            size_bytes: 1000,
+        }
+    }
+
+    #[test]
+    fn sleeping_ata_skips_all_temperature_reads() {
+        let hwmon_calls = Cell::new(0);
+        let smart_calls = Cell::new(0);
+
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Sleeping,
+            |_| {
+                hwmon_calls.set(hwmon_calls.get() + 1);
+                Some(40.0)
+            },
+            |_| None,
+            |_| {
+                smart_calls.set(smart_calls.get() + 1);
+                Some(40.0)
+            },
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Sleeping);
+        assert_eq!(hwmon_calls.get(), 0);
+        assert_eq!(smart_calls.get(), 0);
+    }
+
+    #[test]
+    fn unknown_ata_skips_all_temperature_reads() {
+        let hwmon_calls = Cell::new(0);
+        let smart_calls = Cell::new(0);
+
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Unknown,
+            |_| {
+                hwmon_calls.set(hwmon_calls.get() + 1);
+                Some(40.0)
+            },
+            |_| None,
+            |_| {
+                smart_calls.set(smart_calls.get() + 1);
+                Some(40.0)
+            },
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Unavailable);
+        assert_eq!(hwmon_calls.get(), 0);
+        assert_eq!(smart_calls.get(), 0);
+    }
+
+    #[test]
+    fn awake_ata_allows_smart_temperature() {
+        let smart_calls = Cell::new(0);
+
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Awake,
+            |_| None,
+            |_| None,
+            |_| {
+                smart_calls.set(smart_calls.get() + 1);
+                Some(42.0)
+            },
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Valid(42.0));
+        assert_eq!(smart_calls.get(), 1);
+    }
+
+    #[test]
+    fn awake_ata_temperature_failure_is_unavailable() {
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Awake,
+            |_| None,
+            |_| None,
+            |_| None,
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Unavailable);
+    }
+
+    #[test]
+    fn invalid_temperature_is_unavailable() {
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Awake,
+            |_| Some(f64::NAN),
+            |_| None,
+            |_| None,
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Unavailable);
+    }
+
+    #[test]
+    fn awake_ata_prefers_hwmon_without_smart() {
+        let smart_calls = Cell::new(0);
+
+        let status = read_temperature_status_with(
+            &ata_disk(),
+            |_| DiskPowerState::Awake,
+            |_| Some(38.0),
+            |_| None,
+            |_| {
+                smart_calls.set(smart_calls.get() + 1);
+                Some(42.0)
+            },
+        );
+
+        assert_eq!(status, DiskTemperatureStatus::Valid(38.0));
+        assert_eq!(smart_calls.get(), 0);
     }
 }
