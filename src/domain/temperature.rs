@@ -66,17 +66,11 @@ mod tests {
 
     #[test]
     fn invalid_temperature_is_rejected() {
-        assert_eq!(
-            DiskTemperatureStatus::Valid(f64::NAN).temperature(),
-            None
-        );
+        assert_eq!(DiskTemperatureStatus::Valid(f64::NAN).temperature(), None);
         assert_eq!(
             DiskTemperatureStatus::Valid(f64::INFINITY).temperature(),
             None
         );
-        assert_eq!(
-            DiskTemperatureStatus::Valid(-1.0).temperature(),
-            None
-        );
+        assert_eq!(DiskTemperatureStatus::Valid(-1.0).temperature(), None);
     }
 }
