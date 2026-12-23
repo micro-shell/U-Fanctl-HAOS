@@ -1,4 +1,3 @@
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -131,11 +130,7 @@ impl TemperatureService {
         cache.cpu
     }
 
-    fn disk_readings(
-        &self,
-        cache: &mut Cache,
-        with_temperatures: bool,
-    ) -> Vec<DiskReading> {
+    fn disk_readings(&self, cache: &mut Cache, with_temperatures: bool) -> Vec<DiskReading> {
         if !with_temperatures {
             return Vec::new();
         }
@@ -229,10 +224,7 @@ fn resolve_disk_status(
     }
 }
 
-fn resolve_max_temperature(
-    cpu: Option<f64>,
-    disk: DiskTemperatureStatus,
-) -> Option<f64> {
+fn resolve_max_temperature(cpu: Option<f64>, disk: DiskTemperatureStatus) -> Option<f64> {
     let cpu = cpu.filter(|t| t.is_finite() && *t >= 0.0)?;
 
     match disk {
@@ -363,10 +355,8 @@ mod tests {
     #[test]
     fn selected_missing_disk_does_not_fallback() {
         let disks = vec![disk("/dev/sda")];
-        let statuses = HashMap::from([(
-            "/dev/sda".to_string(),
-            DiskTemperatureStatus::Valid(40.0),
-        )]);
+        let statuses =
+            HashMap::from([("/dev/sda".to_string(), DiskTemperatureStatus::Valid(40.0))]);
 
         assert_eq!(
             resolve_disk_status(&disks, &statuses, "/dev/sdb"),
