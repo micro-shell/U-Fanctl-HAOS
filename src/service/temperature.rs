@@ -399,10 +399,7 @@ mod tests {
             }]
         }
 
-        fn read_temperatures(
-            &self,
-            devices: &[DiskDevice],
-        ) -> HashMap<String, f64> {
+        fn read_temperatures(&self, devices: &[DiskDevice]) -> HashMap<String, f64> {
             let status = *self.status.lock().unwrap();
 
             devices
@@ -415,10 +412,7 @@ mod tests {
                 .collect()
         }
 
-        fn read_statuses(
-            &self,
-            devices: &[DiskDevice],
-        ) -> HashMap<String, DiskTemperatureStatus> {
+        fn read_statuses(&self, devices: &[DiskDevice]) -> HashMap<String, DiskTemperatureStatus> {
             let status = *self.status.lock().unwrap();
 
             devices
@@ -431,9 +425,7 @@ mod tests {
     #[tokio::test]
     async fn temperature_service_recovers_without_cache() {
         let directory = tempfile::tempdir().unwrap();
-        let config = Arc::new(
-            ConfigStore::open(directory.path().join("config.json")).unwrap(),
-        );
+        let config = Arc::new(ConfigStore::open(directory.path().join("config.json")).unwrap());
 
         config
             .update(|current| {
