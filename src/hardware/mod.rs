@@ -49,10 +49,7 @@ pub trait DiskSensor: Send + Sync {
 
     // Compatibility method for existing test sensors.
     // A missing temperature is Unavailable, never assumed Sleeping.
-    fn read_statuses(
-        &self,
-        devices: &[DiskDevice],
-    ) -> HashMap<String, DiskTemperatureStatus> {
+    fn read_statuses(&self, devices: &[DiskDevice]) -> HashMap<String, DiskTemperatureStatus> {
         let temperatures = self.read_temperatures(devices);
 
         devices
@@ -82,20 +79,17 @@ impl DiskSensor for SysfsDiskSensor {
         self.read_statuses(devices)
             .into_iter()
             .filter_map(|(device, status)| {
-                status.temperature().map(|temperature| (device, temperature))
+                status
+                    .temperature()
+                    .map(|temperature| (device, temperature))
             })
             .collect()
     }
 
-    fn read_statuses(
-        &self,
-        devices: &[DiskDevice],
-    ) -> HashMap<String, DiskTemperatureStatus> {
+    fn read_statuses(&self, devices: &[DiskDevice]) -> HashMap<String, DiskTemperatureStatus> {
         devices
             .iter()
-            .map(|device| {
-                (device.device.clone(), read_temperature_status(device))
-            })
+            .map(|device| (device.device.clone(), read_temperature_status(device)))
             .collect()
     }
 }
@@ -123,9 +117,7 @@ fn read_temperature_status(device: &DiskDevice) -> DiskTemperatureStatus {
         }
     }
 
-    let temperature = if let Some(value) =
-        disk_hwmon::read_temperature(&device.name)
-    {
+    let temperature = if let Some(value) = disk_hwmon::read_temperature(&device.name) {
         Some(value)
     } else if disk_nvme::is_nvme(&device.name) {
         disk_nvme::read_temperature(&device.name)
@@ -136,9 +128,7 @@ fn read_temperature_status(device: &DiskDevice) -> DiskTemperatureStatus {
     };
 
     match temperature {
-        Some(value) if value.is_finite() && value >= 0.0 => {
-            DiskTemperatureStatus::Valid(value)
-        }
+        Some(value) if value.is_finite() && value >= 0.0 => DiskTemperatureStatus::Valid(value),
         _ => {
             debug!(
                 device = %device.device,
