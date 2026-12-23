@@ -200,7 +200,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         StartupOutcome::Ready(speed) => speed,
         StartupOutcome::NotInitialized => None,
     };
-    
+
     let mut history = SpeedHistory::default();
     let mut governor = SpeedGovernor::new(MAX_SPEED);
 
@@ -538,7 +538,7 @@ mod tests {
         assert!(governor.primed);
         assert_eq!(governor.propose(70, now, false), None);
     }
-    
+
     #[test]
     fn unconfirmed_startup_keeps_governor_unprimed() {
         let governor = SpeedGovernor::new(MAX_SPEED);
