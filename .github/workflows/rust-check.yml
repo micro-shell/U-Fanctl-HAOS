@@ -1,6 +1,9 @@
-name: Rust Format and Test
+name: Rust Safety Check
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -8,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    name: Format, Compile and Test
+    name: Compile and Test
     runs-on: ubuntu-latest
 
     steps:
@@ -20,22 +23,11 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Format Rust code
-        run: cargo fmt --all
-
-      - name: Upload formatted files
-        uses: actions/upload-artifact@v4
-        with:
-          name: formatted-rust-source
-          path: |
-            src/
-            tests/
-          retention-days: 7
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Compile
         run: cargo check --locked
 
       - name: Run tests
-        env:
-          UFANCTL_API_TOKEN: "test-only-u-fanctl-api-token-0123456789abcdef"
         run: cargo test --locked
