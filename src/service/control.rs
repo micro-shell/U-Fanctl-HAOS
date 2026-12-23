@@ -246,8 +246,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         } else {
             match read_snapshot(&state).await {
                 Some(snapshot) => {
-                    let now = Instant::now();
-                    
+                    let now = Instant::now();                    
                     // Only confirmed write results may update governor state.
                     // The SMBus control register is not physical RPM feedback.
 
@@ -502,19 +501,15 @@ mod tests {
         let retry = governor.propose(100, now + Duration::from_secs(2), true);
         assert_eq!(retry, Some(100));
     }
-    
+
     #[test]
     fn failed_write_preserves_confirmed_speed() {
         let now = Instant::now();
-        let mut governor = SpeedGovernor::new_at(50, now);
-    
-        handle_result(&mut governor, 70, FanWriteResult::Failed);
-    
+        let mut governor = SpeedGovernor::new_at(50, now);    
+        handle_result(&mut governor, 70, FanWriteResult::Failed);    
         assert_eq!(governor.last, 50);
-        assert!(governor.primed);
-    
-        let retry = governor.propose(80, now + Duration::from_secs(2), false);
-    
+        assert!(governor.primed);    
+        let retry = governor.propose(80, now + Duration::from_secs(2), false);    
         assert_eq!(retry, Some(70));
     }    
 }
