@@ -141,6 +141,11 @@ impl SpeedGovernor {
     fn invalidate(&mut self) {
         self.primed = false;
     }
+    
+    fn write_failed(&mut self) {
+    // Preserve the last confirmed command and ramp history.
+    // The next normal cycle can retry without jumping to target.
+    }
 }
 
 pub fn next_speed(
@@ -302,8 +307,8 @@ fn handle_result(governor: &mut SpeedGovernor, speed: i32, result: FanWriteResul
             info!(requested_speed = speed, "模拟调速，未写入硬件");
         }
         FanWriteResult::Failed => {
-            governor.invalidate();
-            warn!(requested_speed = speed, "I2C 写入失败，等待重试");
+            governor.write_failed();
+            warn!(requested_speed = speed, "I2C 写入失败，保留上次确认状态");
         }
         FanWriteResult::Unavailable => {
             governor.invalidate();
