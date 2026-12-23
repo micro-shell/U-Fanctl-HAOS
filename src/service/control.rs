@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -274,8 +273,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         let snapshot = read_snapshot(&state).await;
         let now = Instant::now();
 
-        let (target, bypass_ramp) =
-            select_target(&config, snapshot.as_ref(), &mut history, now);
+        let (target, bypass_ramp) = select_target(&config, snapshot.as_ref(), &mut history, now);
 
         if snapshot.is_none() {
             error!("温度采集任务失败，请求安全速度");
@@ -577,8 +575,7 @@ mod tests {
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (target, bypass) =
-            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (target, bypass) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         assert_eq!(target, MAX_SPEED);
         assert!(bypass);
@@ -593,8 +590,7 @@ mod tests {
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (failed_target, _) =
-            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (failed_target, _) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         let (recovered_target, bypass) =
             select_target(&config, Some(&snapshot(40.0)), &mut history, now);
