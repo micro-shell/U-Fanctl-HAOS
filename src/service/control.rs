@@ -203,7 +203,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
     
     let mut history = SpeedHistory::default();
     let mut governor = SpeedGovernor::new(MAX_SPEED);
-    
+
     if let Some(speed) = startup_speed {
         governor.commit(speed, Instant::now());
     }
@@ -526,14 +526,14 @@ mod tests {
         let retry = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(retry, Some(70));
     }
-    
+
     #[test]
     fn startup_confirmed_speed_initializes_governor() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new(MAX_SPEED);
-    
+
         governor.commit(70, now);
-    
+
         assert_eq!(governor.last, 70);
         assert!(governor.primed);
         assert_eq!(governor.propose(70, now, false), None);
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn unconfirmed_startup_keeps_governor_unprimed() {
         let governor = SpeedGovernor::new(MAX_SPEED);
-    
+
         assert!(!governor.primed);
     }
 }
