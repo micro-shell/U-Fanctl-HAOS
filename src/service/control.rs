@@ -141,7 +141,7 @@ impl SpeedGovernor {
     fn invalidate(&mut self) {
         self.primed = false;
     }
-    
+
     fn write_failed(&mut self) {
         // Preserve the last confirmed command and ramp history.
         // The next normal cycle can retry without jumping to target.
@@ -501,7 +501,7 @@ mod tests {
         assert!(!is_critical(&config, &snapshot(80.0)));
     }
 
-   #[test]
+    #[test]
     fn failed_write_can_be_retried() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
