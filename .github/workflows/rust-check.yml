@@ -14,6 +14,9 @@ jobs:
     name: Compile and Test
     runs-on: ubuntu-latest
 
+    env:
+      UFANCTL_API_TOKEN: "test-only-u-fanctl-api-token-0123456789abcdef"
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -28,6 +31,12 @@ jobs:
 
       - name: Compile
         run: cargo check --locked
+
+      - name: Verify test authentication
+        run: |
+          test -n "$UFANCTL_API_TOKEN"
+          test "${#UFANCTL_API_TOKEN}" -ge 32
+          echo "Test authentication configured"
 
       - name: Run tests
         run: cargo test --locked
