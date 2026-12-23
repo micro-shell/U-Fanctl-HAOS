@@ -1,3 +1,4 @@
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,6 @@ impl SpeedHistory {
     }
 }
 
-// Tracks only the last confirmed command, not a proposed speed.
 struct SpeedGovernor {
     last: i32,
     last_at: Instant,
@@ -89,7 +89,6 @@ impl SpeedGovernor {
         }
     }
 
-    // Pure proposal: never changes confirmed state.
     fn propose(&self, target: i32, now: Instant, critical: bool) -> Option<i32> {
         let target = target.clamp(MIN_SPEED, MAX_SPEED);
 
@@ -102,6 +101,7 @@ impl SpeedGovernor {
         }
 
         let delta = target - self.last;
+
         if delta.abs() <= DEADBAND {
             return None;
         }
@@ -129,8 +129,49 @@ impl SpeedGovernor {
         self.primed = false;
     }
 
+    fn confirmed_max(&self) -> bool {
+        self.primed && self.last == MAX_SPEED
+    }
+
     fn write_failed(&mut self) {
         // Preserve the last confirmed command and ramp history.
+    }
+}
+
+#[derive(Debug, Default)]
+struct SafetyLock {
+    pending: bool,
+}
+
+impl SafetyLock {
+    fn from_startup(governor: &SpeedGovernor) -> Self {
+        Self {
+            pending: !governor.primed,
+        }
+    }
+
+    fn observe(&mut self, critical: bool, governor: &SpeedGovernor) {
+        if critical && !governor.confirmed_max() {
+            self.pending = true;
+        }
+    }
+
+    fn target(&self, normal_target: i32) -> i32 {
+        if self.pending {
+            MAX_SPEED
+        } else {
+            normal_target
+        }
+    }
+
+    fn confirmed(&mut self, speed: i32, result: FanWriteResult) {
+        if self.pending && speed == MAX_SPEED && result == FanWriteResult::Written {
+            self.pending = false;
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.pending = true;
     }
 }
 
@@ -168,8 +209,8 @@ pub fn next_speed_at(
     };
 
     let temperature = history.update(snapshot.control_temperature, &source, now);
-
     let points = config.curve.domain_points();
+
     Some(curve::evaluate(&points, temperature))
 }
 
@@ -200,10 +241,7 @@ fn select_target(
 
     if config.control.manual {
         history.reset();
-        return (
-            config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED),
-            true,
-        );
+        return (config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED), true);
     }
 
     let target = snapshot
@@ -213,14 +251,12 @@ fn select_target(
     (target, false)
 }
 
-// Startup manual speed must pass the temperature safety gate.
 fn startup_manual_target(config: &AppConfig, snapshot: Option<&Snapshot>) -> i32 {
     let mut history = SpeedHistory::default();
     let (target, _) = select_target(config, snapshot, &mut history, Instant::now());
     target
 }
 
-// A lower startup speed requires a previously confirmed MAX_SPEED write.
 fn startup_speed_target(
     config: &AppConfig,
     snapshot: Option<&Snapshot>,
@@ -263,6 +299,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         governor.commit(speed, Instant::now());
     }
 
+    let mut safety_lock = SafetyLock::from_startup(&governor);
     let mut last_retry = Instant::now();
 
     loop {
@@ -283,36 +320,47 @@ async fn run(state: AppState, shutdown: CancellationToken) {
 
             if initialized {
                 governor.invalidate();
+                safety_lock.invalidate();
             }
         }
 
         if !state.fan.is_valid() {
             governor.invalidate();
+            safety_lock.invalidate();
 
             if sleep_or_shutdown(interval, &shutdown).await {
                 break;
             }
+
             continue;
         }
 
         let snapshot = read_snapshot(&state).await;
         let now = Instant::now();
 
-        let (target, bypass_ramp) = select_target(&config, snapshot.as_ref(), &mut history, now);
+        let (normal_target, bypass_ramp) =
+            select_target(&config, snapshot.as_ref(), &mut history, now);
+
+        let critical = snapshot
+            .as_ref()
+            .map(|value| is_critical(&config, value))
+            .unwrap_or(true);
+
+        safety_lock.observe(critical, &governor);
+
+        let target = safety_lock.target(normal_target);
+        let bypass_ramp = bypass_ramp || safety_lock.pending;
 
         if snapshot.is_none() {
             error!("温度采集任务失败，请求安全速度");
-        } else if snapshot
-            .as_ref()
-            .map(|value| is_critical(&config, value))
-            .unwrap_or(false)
-        {
+        } else if critical {
             warn!("温度无效或超过临界值，请求安全速度");
         }
 
         if let Some(speed) = governor.propose(target, now, bypass_ramp) {
             let result = set_speed(&state, speed).await;
             handle_result(&mut governor, speed, result);
+            safety_lock.confirmed(speed, result);
         }
 
         if sleep_or_shutdown(interval, &shutdown).await {
@@ -359,7 +407,6 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
     }
 
     let mut confirmed_speed = None;
-
     let result = set_speed(state, MAX_SPEED).await;
 
     if result == FanWriteResult::Written {
@@ -437,6 +484,13 @@ mod tests {
         }
     }
 
+    fn manual_config() -> AppConfig {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+        config
+    }
+
     #[test]
     fn governor_ignores_deadband() {
         let now = Instant::now();
@@ -474,7 +528,6 @@ mod tests {
             governor.propose(80, now + Duration::from_secs(1), false),
             Some(60)
         );
-
         assert_eq!(governor.last, 50);
     }
 
@@ -505,7 +558,7 @@ mod tests {
 
         assert_eq!(
             governor.propose(MAX_SPEED, now + Duration::from_millis(1), true),
-            Some(100)
+            Some(MAX_SPEED)
         );
     }
 
@@ -517,7 +570,6 @@ mod tests {
             next_speed(&config(), &snapshot(-1.0), &mut history),
             Some(MAX_SPEED)
         );
-
         assert_eq!(
             next_speed(&config(), &snapshot(f64::NAN), &mut history),
             Some(MAX_SPEED)
@@ -558,14 +610,18 @@ mod tests {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
 
-        let first = governor.propose(100, now + Duration::from_secs(1), true);
-        assert_eq!(first, Some(100));
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
+            Some(MAX_SPEED)
+        );
 
-        handle_result(&mut governor, 100, FanWriteResult::Failed);
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Failed);
+
         assert_eq!(governor.last, 50);
-
-        let retry = governor.propose(100, now + Duration::from_secs(2), true);
-        assert_eq!(retry, Some(100));
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(2), true),
+            Some(MAX_SPEED)
+        );
     }
 
     #[test]
@@ -577,9 +633,10 @@ mod tests {
 
         assert_eq!(governor.last, 50);
         assert!(governor.primed);
-
-        let retry = governor.propose(80, now + Duration::from_secs(2), false);
-        assert_eq!(retry, Some(70));
+        assert_eq!(
+            governor.propose(80, now + Duration::from_secs(2), false),
+            Some(70)
+        );
     }
 
     #[test]
@@ -597,20 +654,16 @@ mod tests {
     #[test]
     fn unconfirmed_startup_keeps_governor_unprimed() {
         let governor = SpeedGovernor::new(MAX_SPEED);
-
         assert!(!governor.primed);
     }
 
     #[test]
     fn manual_failure_overrides_manual_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (target, bypass) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (target, bypass) =
+            select_target(&manual_config(), Some(&snapshot(-1.0)), &mut history, now);
 
         assert_eq!(target, MAX_SPEED);
         assert!(bypass);
@@ -618,14 +671,12 @@ mod tests {
 
     #[test]
     fn manual_recovers_after_temperature_returns() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let now = Instant::now();
         let mut history = SpeedHistory::default();
+        let config = manual_config();
 
-        let (failed_target, _) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (failed_target, _) =
+            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         let (recovered_target, bypass) =
             select_target(&config, Some(&snapshot(40.0)), &mut history, now);
@@ -637,14 +688,10 @@ mod tests {
 
     #[test]
     fn missing_snapshot_overrides_manual_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (target, bypass) = select_target(&config, None, &mut history, now);
+        let (target, bypass) = select_target(&manual_config(), None, &mut history, now);
 
         assert_eq!(target, MAX_SPEED);
         assert!(bypass);
@@ -684,7 +731,6 @@ mod tests {
         handle_result(&mut governor, MAX_SPEED, FanWriteResult::Simulated);
 
         assert_eq!(governor.last, 30);
-
         assert_eq!(
             governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
             Some(MAX_SPEED)
@@ -699,7 +745,6 @@ mod tests {
         handle_result(&mut governor, MAX_SPEED, FanWriteResult::Unavailable);
 
         assert!(!governor.primed);
-
         assert_eq!(
             governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
             Some(MAX_SPEED)
@@ -708,42 +753,29 @@ mod tests {
 
     #[test]
     fn startup_manual_failure_keeps_max_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_manual_target(&config, Some(&snapshot(-1.0))),
+            startup_manual_target(&manual_config(), Some(&snapshot(-1.0))),
             MAX_SPEED
         );
     }
 
     #[test]
     fn startup_manual_missing_snapshot_keeps_max_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
-        assert_eq!(startup_manual_target(&config, None), MAX_SPEED);
+        assert_eq!(startup_manual_target(&manual_config(), None), MAX_SPEED);
     }
 
     #[test]
     fn startup_manual_valid_temperature_allows_manual_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
-        assert_eq!(startup_manual_target(&config, Some(&snapshot(40.0))), 30);
+        assert_eq!(
+            startup_manual_target(&manual_config(), Some(&snapshot(40.0))),
+            30
+        );
     }
 
     #[test]
     fn startup_manual_critical_temperature_keeps_max_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_manual_target(&config, Some(&snapshot(101.0))),
+            startup_manual_target(&manual_config(), Some(&snapshot(101.0))),
             MAX_SPEED
         );
     }
@@ -751,75 +783,51 @@ mod tests {
     #[test]
     fn startup_simulated_write_is_not_confirmed() {
         let mut governor = SpeedGovernor::new(MAX_SPEED);
-
         handle_result(&mut governor, MAX_SPEED, FanWriteResult::Simulated);
-
         assert!(!governor.primed);
     }
 
     #[test]
     fn startup_failed_write_is_not_confirmed() {
         let mut governor = SpeedGovernor::new(MAX_SPEED);
-
         handle_result(&mut governor, MAX_SPEED, FanWriteResult::Failed);
-
         assert!(!governor.primed);
     }
 
     #[test]
     fn startup_rejects_lower_speed_without_confirmed_max() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(40.0)), None),
+            startup_speed_target(&manual_config(), Some(&snapshot(40.0)), None),
             None
         );
     }
 
     #[test]
     fn startup_allows_lower_speed_after_confirmed_max() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(40.0)), Some(MAX_SPEED)),
+            startup_speed_target(&manual_config(), Some(&snapshot(40.0)), Some(MAX_SPEED)),
             Some(30)
         );
     }
 
     #[test]
     fn startup_failure_retries_max_if_unconfirmed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(-1.0)), None),
+            startup_speed_target(&manual_config(), Some(&snapshot(-1.0)), None),
             Some(MAX_SPEED)
         );
     }
 
     #[test]
     fn startup_does_not_repeat_confirmed_max() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(-1.0)), Some(MAX_SPEED)),
+            startup_speed_target(&manual_config(), Some(&snapshot(-1.0)), Some(MAX_SPEED)),
             None
         );
     }
 
     #[test]
     fn startup_simulated_result_cannot_authorize_lower_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let confirmed = if FanWriteResult::Simulated == FanWriteResult::Written {
             Some(MAX_SPEED)
         } else {
@@ -827,17 +835,13 @@ mod tests {
         };
 
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            startup_speed_target(&manual_config(), Some(&snapshot(40.0)), confirmed),
             None
         );
     }
 
     #[test]
     fn startup_failed_result_cannot_authorize_lower_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let confirmed = if FanWriteResult::Failed == FanWriteResult::Written {
             Some(MAX_SPEED)
         } else {
@@ -845,17 +849,13 @@ mod tests {
         };
 
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            startup_speed_target(&manual_config(), Some(&snapshot(40.0)), confirmed),
             None
         );
     }
 
     #[test]
     fn startup_unavailable_result_cannot_authorize_lower_speed() {
-        let mut config = config();
-        config.control.manual = true;
-        config.control.manual_speed = 30;
-
         let confirmed = if FanWriteResult::Unavailable == FanWriteResult::Written {
             Some(MAX_SPEED)
         } else {
@@ -863,8 +863,132 @@ mod tests {
         };
 
         assert_eq!(
-            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            startup_speed_target(&manual_config(), Some(&snapshot(40.0)), confirmed),
             None
         );
+    }
+
+    #[test]
+    fn safety_lock_blocks_lower_speed_until_max_confirmed() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(30, now);
+        let mut lock = SafetyLock::default();
+
+        lock.observe(true, &governor);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        lock.confirmed(MAX_SPEED, FanWriteResult::Failed);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        lock.confirmed(MAX_SPEED, FanWriteResult::Simulated);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        lock.confirmed(MAX_SPEED, FanWriteResult::Unavailable);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        lock.confirmed(MAX_SPEED, FanWriteResult::Written);
+        assert_eq!(lock.target(30), 30);
+    }
+
+    #[test]
+    fn safety_lock_ignores_unrelated_successful_write() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(30, now);
+        let mut lock = SafetyLock::default();
+
+        lock.observe(true, &governor);
+        lock.confirmed(30, FanWriteResult::Written);
+
+        assert_eq!(lock.target(30), MAX_SPEED);
+    }
+
+    #[test]
+    fn safety_lock_inherits_unconfirmed_startup() {
+        let governor = SpeedGovernor::new(MAX_SPEED);
+        let lock = SafetyLock::from_startup(&governor);
+
+        assert!(lock.pending);
+        assert_eq!(lock.target(30), MAX_SPEED);
+    }
+
+    #[test]
+    fn safety_lock_accepts_confirmed_max_without_duplicate_write() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(MAX_SPEED, now);
+        let mut lock = SafetyLock::default();
+
+        lock.observe(true, &governor);
+
+        assert!(!lock.pending);
+        assert_eq!(lock.target(30), 30);
+    }
+
+    #[test]
+    fn safety_lock_stays_pending_after_device_invalidation() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(MAX_SPEED, now);
+        let mut lock = SafetyLock::default();
+
+        governor.invalidate();
+        lock.invalidate();
+
+        assert!(lock.pending);
+        assert_eq!(lock.target(30), MAX_SPEED);
+    }
+
+    #[test]
+    fn safety_lock_full_failure_recovery_sequence() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(30, now);
+        let mut lock = SafetyLock::default();
+
+        lock.observe(true, &governor);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Failed);
+        lock.confirmed(MAX_SPEED, FanWriteResult::Failed);
+        assert!(lock.pending);
+
+        lock.observe(false, &governor);
+        assert_eq!(lock.target(30), MAX_SPEED);
+
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Written);
+        lock.confirmed(MAX_SPEED, FanWriteResult::Written);
+
+        assert!(!lock.pending);
+        assert_eq!(lock.target(30), 30);
+    }
+
+    #[test]
+    fn safety_lock_reenters_after_new_failure() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(30, now);
+        let mut lock = SafetyLock::default();
+
+        lock.observe(true, &governor);
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Written);
+        lock.confirmed(MAX_SPEED, FanWriteResult::Written);
+
+        assert!(!lock.pending);
+
+        handle_result(&mut governor, 30, FanWriteResult::Written);
+        assert_eq!(governor.last, 30);
+
+        lock.observe(true, &governor);
+        assert!(lock.pending);
+        assert_eq!(lock.target(30), MAX_SPEED);
+    }
+
+    #[test]
+    fn safety_lock_does_not_clear_pending_without_new_confirmation() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(MAX_SPEED, now);
+        let mut lock = SafetyLock::default();
+
+        lock.invalidate();
+        lock.observe(true, &governor);
+
+        assert!(lock.pending);
+        assert_eq!(lock.target(30), MAX_SPEED);
     }
 }
