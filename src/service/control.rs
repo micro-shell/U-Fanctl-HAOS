@@ -511,5 +511,5 @@ mod tests {
         assert!(governor.primed);
         let retry = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(retry, Some(70));
-    }    
+    }
 }
