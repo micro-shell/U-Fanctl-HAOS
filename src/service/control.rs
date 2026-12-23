@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -241,7 +240,10 @@ fn select_target(
 
     if config.control.manual {
         history.reset();
-        return (config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED), true);
+        return (
+            config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED),
+            true,
+        );
     }
 
     let target = snapshot
@@ -675,8 +677,7 @@ mod tests {
         let mut history = SpeedHistory::default();
         let config = manual_config();
 
-        let (failed_target, _) =
-            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (failed_target, _) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         let (recovered_target, bypass) =
             select_target(&config, Some(&snapshot(40.0)), &mut history, now);
