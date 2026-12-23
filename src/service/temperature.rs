@@ -1,3 +1,4 @@
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,21 @@ use crate::hardware::{CpuSensor, DiskDevice, DiskSensor};
 
 const CPU_CACHE: Duration = Duration::from_secs(1);
 const DISK_CACHE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+struct CachePolicy {
+    cpu: Duration,
+    disk: Duration,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            cpu: CPU_CACHE,
+            disk: DISK_CACHE,
+        }
+    }
+}
 
 struct Cache {
     cpu: Option<f64>,
@@ -24,6 +40,7 @@ pub struct TemperatureService {
     cpu: Arc<dyn CpuSensor>,
     disk: Arc<dyn DiskSensor>,
     cache: Mutex<Cache>,
+    cache_policy: CachePolicy,
 }
 
 impl TemperatureService {
@@ -43,11 +60,25 @@ impl TemperatureService {
                 disk_statuses: HashMap::new(),
                 disks_at: None,
             }),
+            cache_policy: CachePolicy::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_cache_policy(
+        config: Arc<ConfigStore>,
+        cpu: Arc<dyn CpuSensor>,
+        disk: Arc<dyn DiskSensor>,
+        cache_policy: CachePolicy,
+    ) -> Self {
+        let mut service = Self::new(config, cpu, disk);
+        service.cache_policy = cache_policy;
+        service
     }
 
     pub fn read(&self) -> Snapshot {
         let mut cache = self.cache.lock();
+
         let cpu = self
             .cpu_temperature(&mut cache)
             .filter(|t| t.is_finite() && *t >= 0.0);
@@ -90,7 +121,7 @@ impl TemperatureService {
         let now = Instant::now();
 
         if let Some(at) = cache.cpu_at {
-            if now.duration_since(at) < CPU_CACHE {
+            if now.duration_since(at) < self.cache_policy.cpu {
                 return cache.cpu;
             }
         }
@@ -100,7 +131,11 @@ impl TemperatureService {
         cache.cpu
     }
 
-    fn disk_readings(&self, cache: &mut Cache, with_temperatures: bool) -> Vec<DiskReading> {
+    fn disk_readings(
+        &self,
+        cache: &mut Cache,
+        with_temperatures: bool,
+    ) -> Vec<DiskReading> {
         if !with_temperatures {
             return Vec::new();
         }
@@ -108,7 +143,7 @@ impl TemperatureService {
         let now = Instant::now();
 
         if let Some(at) = cache.disks_at {
-            if now.duration_since(at) < DISK_CACHE {
+            if now.duration_since(at) < self.cache_policy.disk {
                 return cache.disks.clone();
             }
         }
@@ -194,7 +229,10 @@ fn resolve_disk_status(
     }
 }
 
-fn resolve_max_temperature(cpu: Option<f64>, disk: DiskTemperatureStatus) -> Option<f64> {
+fn resolve_max_temperature(
+    cpu: Option<f64>,
+    disk: DiskTemperatureStatus,
+) -> Option<f64> {
     let cpu = cpu.filter(|t| t.is_finite() && *t >= 0.0)?;
 
     match disk {
@@ -222,9 +260,28 @@ mod tests {
     }
 
     #[test]
+    fn default_cache_policy_is_unchanged() {
+        let policy = CachePolicy::default();
+
+        assert_eq!(policy.cpu, Duration::from_secs(1));
+        assert_eq!(policy.disk, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn zero_cache_policy_disables_caching() {
+        let policy = CachePolicy {
+            cpu: Duration::ZERO,
+            disk: Duration::ZERO,
+        };
+
+        assert_eq!(policy.cpu, Duration::ZERO);
+        assert_eq!(policy.disk, Duration::ZERO);
+    }
+
+    #[test]
     fn max_uses_highest_valid_temperature() {
         assert_eq!(
-            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Valid(45.0),),
+            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Valid(45.0)),
             Some(45.0)
         );
     }
@@ -232,7 +289,7 @@ mod tests {
     #[test]
     fn sleeping_disk_uses_cpu_temperature() {
         assert_eq!(
-            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Sleeping,),
+            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Sleeping),
             Some(40.0)
         );
     }
@@ -240,7 +297,7 @@ mod tests {
     #[test]
     fn unavailable_disk_triggers_failure() {
         assert_eq!(
-            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Unavailable,),
+            resolve_max_temperature(Some(40.0), DiskTemperatureStatus::Unavailable),
             None
         );
     }
@@ -248,7 +305,7 @@ mod tests {
     #[test]
     fn missing_cpu_triggers_failure() {
         assert_eq!(
-            resolve_max_temperature(None, DiskTemperatureStatus::Valid(35.0),),
+            resolve_max_temperature(None, DiskTemperatureStatus::Valid(35.0)),
             None
         );
     }
@@ -256,7 +313,7 @@ mod tests {
     #[test]
     fn invalid_cpu_triggers_failure() {
         assert_eq!(
-            resolve_max_temperature(Some(f64::NAN), DiskTemperatureStatus::Sleeping,),
+            resolve_max_temperature(Some(f64::NAN), DiskTemperatureStatus::Sleeping),
             None
         );
     }
@@ -306,8 +363,10 @@ mod tests {
     #[test]
     fn selected_missing_disk_does_not_fallback() {
         let disks = vec![disk("/dev/sda")];
-        let statuses =
-            HashMap::from([("/dev/sda".to_string(), DiskTemperatureStatus::Valid(40.0))]);
+        let statuses = HashMap::from([(
+            "/dev/sda".to_string(),
+            DiskTemperatureStatus::Valid(40.0),
+        )]);
 
         assert_eq!(
             resolve_disk_status(&disks, &statuses, "/dev/sdb"),
