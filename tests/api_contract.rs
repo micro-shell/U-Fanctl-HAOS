@@ -2,10 +2,10 @@ mod common;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
+use common::{fixture, fixture_with_fan};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 use u_fanctl::version;
-use common::{fixture, fixture_with_fan};
 
 // Test-only value. Set the same value in the CI test step environment.
 const TEST_TOKEN: &str = "test-only-u-fanctl-api-token-0123456789abcdef";
@@ -14,18 +14,28 @@ async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, S
     let response = app.clone().oneshot(request).await.expect("发送请求");
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.into_body().collect().await.expect("读取响应体").to_bytes();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("读取响应体")
+        .to_bytes();
     (status, headers, String::from_utf8_lossy(&body).to_string())
 }
 fn admin_request(uri: &str) -> Request<Body> {
-    Request::builder().uri(uri)
+    Request::builder()
+        .uri(uri)
         .header("authorization", format!("Bearer {TEST_TOKEN}"))
-        .body(Body::empty()).expect("构造请求")
+        .body(Body::empty())
+        .expect("构造请求")
 }
 #[tokio::test]
 async fn health_is_anonymous() {
     let fixture = fixture();
-    let request = Request::builder().uri("/api/health").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/api/health")
+        .body(Body::empty())
+        .unwrap();
     let (status, headers, body) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "ok");
@@ -34,25 +44,33 @@ async fn health_is_anonymous() {
 #[tokio::test]
 async fn missing_token_is_unauthorized() {
     let fixture = fixture();
-    let request = Request::builder().uri("/api/v1/system").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/api/v1/system")
+        .body(Body::empty())
+        .unwrap();
     let (status, _, _) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 #[tokio::test]
 async fn invalid_token_is_unauthorized() {
     let fixture = fixture();
-    let request = Request::builder().uri("/api/v1/system")
+    let request = Request::builder()
+        .uri("/api/v1/system")
         .header("authorization", "Bearer invalid")
-        .body(Body::empty()).unwrap();
+        .body(Body::empty())
+        .unwrap();
     let (status, _, _) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 #[tokio::test]
 async fn forged_fnos_admin_headers_are_rejected() {
     let fixture = fixture();
-    let request = Request::builder().uri("/api/v1/system")
-        .header("X-Trim-Userid", "1").header("X-Trim-Isadmin", "true")
-        .body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/api/v1/system")
+        .header("X-Trim-Userid", "1")
+        .header("X-Trim-Isadmin", "true")
+        .body(Body::empty())
+        .unwrap();
     let (status, _, _) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
@@ -85,16 +103,25 @@ async fn unknown_api_returns_404() {
 #[tokio::test]
 async fn gateway_prefix_serves_index_without_redirect() {
     let fixture = fixture();
-    let request = Request::builder().uri("/app/u-fanctl").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/app/u-fanctl")
+        .body(Body::empty())
+        .unwrap();
     let (status, headers, body) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers["content-type"].to_str().unwrap_or("").starts_with("text/html"));
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap_or("")
+        .starts_with("text/html"));
     assert!(body.contains("u-fanctl"));
 }
 #[tokio::test]
 async fn spa_route_falls_back_to_index() {
     let fixture = fixture();
-    let request = Request::builder().uri("/app/u-fanctl/control-view").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/app/u-fanctl/control-view")
+        .body(Body::empty())
+        .unwrap();
     let (status, _, body) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("u-fanctl"));
@@ -102,10 +129,16 @@ async fn spa_route_falls_back_to_index() {
 #[tokio::test]
 async fn assets_are_cached() {
     let fixture = fixture();
-    let request = Request::builder().uri("/app/u-fanctl/assets/app.js").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/app/u-fanctl/assets/app.js")
+        .body(Body::empty())
+        .unwrap();
     let (status, headers, body) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
     assert_eq!(body, "console.log(1)");
 }
 #[tokio::test]
@@ -118,10 +151,15 @@ async fn curve_defaults_returns_eight_points() {
 #[tokio::test]
 async fn invalid_curve_is_rejected() {
     let fixture = fixture();
-    let request = Request::builder().method("PUT").uri("/api/v1/curve")
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/curve")
         .header("authorization", format!("Bearer {TEST_TOKEN}"))
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"points":[{"temperature":40,"speed":50},{"temperature":40,"speed":60}]}"#)).unwrap();
+        .body(Body::from(
+            r#"{"points":[{"temperature":40,"speed":50},{"temperature":40,"speed":60}]}"#,
+        ))
+        .unwrap();
     let (status, _, body) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("曲线温度必须递增"));
@@ -129,10 +167,13 @@ async fn invalid_curve_is_rejected() {
 #[tokio::test]
 async fn manual_control_updates_fan_speed() {
     let fixture = fixture();
-    let request = Request::builder().method("PUT").uri("/api/v1/control")
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/control")
         .header("authorization", format!("Bearer {TEST_TOKEN}"))
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"manual":true,"manualSpeed":50}"#)).unwrap();
+        .body(Body::from(r#"{"manual":true,"manualSpeed":50}"#))
+        .unwrap();
     let (status, _, _) = send(&fixture.app, request).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(fixture.fan.speed(), 50);

@@ -9,9 +9,17 @@ use axum::response::{IntoResponse, Response};
 pub async fn require_gateway_admin(request: Request, next: Next) -> Response {
     let expected = match std::env::var("UFANCTL_API_TOKEN") {
         Ok(value) if value.len() >= 32 && value.is_ascii() => value,
-        _ => return (StatusCode::SERVICE_UNAVAILABLE, "API authentication not configured").into_response(),
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "API authentication not configured",
+            )
+                .into_response()
+        }
     };
-    let supplied = request.headers().get(header::AUTHORIZATION)
+    let supplied = request
+        .headers()
+        .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
