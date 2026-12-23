@@ -36,4 +36,6 @@ jobs:
         run: cargo check --locked
 
       - name: Run tests
+        env:
+          UFANCTL_API_TOKEN: "test-only-u-fanctl-api-token-0123456789abcdef"
         run: cargo test --locked
