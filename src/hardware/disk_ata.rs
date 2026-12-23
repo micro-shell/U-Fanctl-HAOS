@@ -21,7 +21,12 @@ const SMART_LBA_MID: u16 = 0x4F;
 const SMART_LBA_HIGH: u16 = 0xC2;
 
 const SENSE_LENGTH: usize = 32;
-const POWER_MODE_STANDBY: u8 = 0x00;
+const ATA_RETURN_DESCRIPTOR: u8 = 0x09;
+const ATA_RETURN_DESCRIPTOR_LENGTH: usize = 12;
+
+const ATA_STATUS_ERR: u8 = 0x01;
+const ATA_STATUS_DF: u8 = 0x20;
+const ATA_STATUS_BSY: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskPowerState {
@@ -60,14 +65,13 @@ struct SgOutcome {
     status: u8,
     host_status: u16,
     driver_status: u16,
+    sense_len: usize,
 }
 
 pub fn is_ata(name: &str) -> bool {
     name.starts_with("sd") || name.starts_with("hd")
 }
 
-/// ATA 磁盘电源状态。
-/// 无法读取或无法可靠解析时返回 Unknown。
 pub fn power_state(device: &Path) -> DiskPowerState {
     match is_sleeping(device) {
         Some(true) => DiskPowerState::Sleeping,
@@ -76,17 +80,35 @@ pub fn power_state(device: &Path) -> DiskPowerState {
     }
 }
 
-/// 保留原接口，避免影响现有调用者。
 pub fn is_sleeping(device: &Path) -> Option<bool> {
     let fd = open_device(device)?;
     let mode = check_power_mode(fd.as_raw_fd())?;
-    Some(mode == POWER_MODE_STANDBY)
+
+    match classify_power_mode(mode) {
+        DiskPowerState::Sleeping => Some(true),
+        DiskPowerState::Awake => Some(false),
+        DiskPowerState::Unknown => None,
+    }
 }
 
-/// 调用方应先确认磁盘处于 Awake 状态。
 pub fn read_smart_temperature(device: &Path) -> Option<f64> {
     let fd = open_device(device)?;
+
+    let mode = check_power_mode(fd.as_raw_fd())?;
+
+    if classify_power_mode(mode) != DiskPowerState::Awake {
+        return None;
+    }
+
     read_smart_data(fd.as_raw_fd())
+}
+
+fn classify_power_mode(mode: u8) -> DiskPowerState {
+    match mode {
+        0x00 | 0x80 => DiskPowerState::Sleeping,
+        0xFF => DiskPowerState::Awake,
+        _ => DiskPowerState::Unknown,
+    }
 }
 
 fn read_smart_data(fd: libc::c_int) -> Option<f64> {
@@ -142,9 +164,6 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
 
     let outcome = sg_io(fd, &cdb, SG_DXFER_NONE, std::ptr::null_mut(), 0, &mut sense)?;
 
-    // CHECK CONDITION 可能是请求 ATA 返回描述符的正常结果，
-    // 因此不能简单要求 status == 0。
-    // 但主机或驱动层发生错误时不能信任返回数据。
     if outcome.host_status != 0 {
         return None;
     }
@@ -153,39 +172,64 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
         return None;
     }
 
-    // 某些驱动会以 driver_status 报告 sense 信息。
-    // 具体语义依赖内核和控制器，后续还需硬件验证。
     if outcome.driver_status != 0 && outcome.driver_status & 0x0F != 0x08 {
         return None;
     }
 
-    let descriptor = ata_status_descriptor(&sense)?;
-    descriptor.get(3).copied()
+    let descriptor = ata_status_descriptor(&sense, outcome.sense_len)?;
+
+    let ata_status = descriptor[11];
+
+    if ata_status & (ATA_STATUS_ERR | ATA_STATUS_DF | ATA_STATUS_BSY) != 0 {
+        return None;
+    }
+
+    Some(descriptor[3])
 }
 
-fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH]) -> Option<&[u8]> {
-    if sense[0] & 0x7F != 0x72 {
+fn ata_status_descriptor(
+    sense: &[u8; SENSE_LENGTH],
+    sense_len: usize,
+) -> Option<&[u8]> {
+    if sense_len < 8 || sense_len > SENSE_LENGTH {
+        return None;
+    }
+
+    let response_code = sense[0] & 0x7F;
+
+    if response_code != 0x72 && response_code != 0x73 {
+        return None;
+    }
+
+    let additional_length = sense[7] as usize;
+    let valid_end = 8usize.checked_add(additional_length)?;
+
+    if valid_end > sense_len {
         return None;
     }
 
     let mut offset = 8;
 
-    while offset + 2 <= SENSE_LENGTH {
+    while offset + 2 <= valid_end {
         let descriptor_type = sense[offset];
         let length = sense[offset + 1] as usize;
 
-        if descriptor_type == 0x09 {
-            let start = offset + 2;
-            let end = start.checked_add(length)?;
+        let start = offset + 2;
+        let end = start.checked_add(length)?;
 
-            if end <= SENSE_LENGTH {
-                return sense.get(start..end);
-            }
-
+        if end > valid_end {
             return None;
         }
 
-        offset = offset.checked_add(2 + length)?;
+        if descriptor_type == ATA_RETURN_DESCRIPTOR {
+            if length < ATA_RETURN_DESCRIPTOR_LENGTH {
+                return None;
+            }
+
+            return sense.get(start..end);
+        }
+
+        offset = end;
     }
 
     None
@@ -249,7 +293,6 @@ fn sg_io(
     header.sbp = sense.as_mut_ptr() as *mut libc::c_void;
     header.timeout = 5000;
 
-    // SAFETY: header 字段完整，所有指针在 ioctl 调用期间有效。
     let result = unsafe { libc::ioctl(fd, SG_IO as _, &mut header) };
 
     if result < 0 {
@@ -260,19 +303,18 @@ fn sg_io(
         status: header.status,
         host_status: header.host_status,
         driver_status: header.driver_status,
+        sense_len: header.sb_len_wr as usize,
     })
 }
 
 fn open_device(path: &Path) -> Option<OwnedFd> {
     let path = CString::new(path.as_os_str().to_str()?).ok()?;
 
-    // SAFETY: path 是合法的 NUL 结尾 C 字符串。
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
 
     if fd < 0 {
         None
     } else {
-        // SAFETY: fd 是 open 返回的有效文件描述符。
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
@@ -280,6 +322,19 @@ fn open_device(path: &Path) -> Option<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_sense(mode: u8) -> [u8; SENSE_LENGTH] {
+        let mut sense = [0u8; SENSE_LENGTH];
+
+        sense[0] = 0x72;
+        sense[7] = 0x0E;
+        sense[8] = ATA_RETURN_DESCRIPTOR;
+        sense[9] = ATA_RETURN_DESCRIPTOR_LENGTH as u8;
+        sense[12] = mode;
+        sense[20] = 0x50;
+
+        sense
+    }
 
     #[test]
     fn recognizes_ata_device_names() {
@@ -291,28 +346,58 @@ mod tests {
 
     #[test]
     fn missing_device_is_unknown() {
-        let state = power_state(Path::new("/nonexistent-hs201p-test-device"));
-
-        assert_eq!(state, DiskPowerState::Unknown);
+        assert_eq!(
+            power_state(Path::new("/nonexistent-hs201p-test-device")),
+            DiskPowerState::Unknown
+        );
     }
 
     #[test]
-    fn ata_status_descriptor_parses_valid_sense() {
-        let mut sense = [0u8; SENSE_LENGTH];
-        sense[0] = 0x72;
-        sense[7] = 0x0E;
-        sense[8] = 0x09;
-        sense[9] = 0x0C;
-        sense[12] = 0x00;
-
-        let descriptor = ata_status_descriptor(&sense);
-        assert!(descriptor.is_some());
-        assert_eq!(descriptor.unwrap()[3], 0x00);
+    fn classifies_known_power_modes() {
+        assert_eq!(classify_power_mode(0x00), DiskPowerState::Sleeping);
+        assert_eq!(classify_power_mode(0x80), DiskPowerState::Sleeping);
+        assert_eq!(classify_power_mode(0xFF), DiskPowerState::Awake);
+        assert_eq!(classify_power_mode(0x12), DiskPowerState::Unknown);
     }
 
     #[test]
-    fn invalid_sense_returns_none() {
-        let sense = [0u8; SENSE_LENGTH];
-        assert!(ata_status_descriptor(&sense).is_none());
+    fn parses_valid_ata_descriptor() {
+        let sense = valid_sense(0xFF);
+
+        let descriptor = ata_status_descriptor(&sense, 22).unwrap();
+
+        assert_eq!(descriptor[3], 0xFF);
+        assert_eq!(descriptor[11], 0x50);
+    }
+
+    #[test]
+    fn rejects_truncated_sense() {
+        let sense = valid_sense(0xFF);
+
+        assert!(ata_status_descriptor(&sense, 12).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_response_code() {
+        let mut sense = valid_sense(0xFF);
+        sense[0] = 0x70;
+
+        assert!(ata_status_descriptor(&sense, 22).is_none());
+    }
+
+    #[test]
+    fn rejects_short_ata_descriptor() {
+        let mut sense = valid_sense(0xFF);
+        sense[9] = 4;
+
+        assert!(ata_status_descriptor(&sense, 22).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_additional_length() {
+        let mut sense = valid_sense(0xFF);
+        sense[7] = 30;
+
+        assert!(ata_status_descriptor(&sense, 22).is_none());
     }
 }
