@@ -1,7 +1,8 @@
-use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -15,6 +16,8 @@ use u_fanctl::server::paths;
 use u_fanctl::service::control;
 use u_fanctl::service::temperature::TemperatureService;
 use u_fanctl::{version, AppState};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -42,17 +45,12 @@ fn main() -> ExitCode {
         eprintln!("错误: 端口无效：0");
         return ExitCode::from(2);
     }
-    let port = cli
-        .port
-        .unwrap_or_else(|| u16::try_from(store.current().system.port).unwrap_or(3233));
+    let port = cli.port.unwrap_or_else(|| u16::try_from(store.current().system.port).unwrap_or(3233));
     if socket.is_none() && port == 0 {
         eprintln!("错误: 端口无效：0");
         return ExitCode::from(2);
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("错误: 初始化运行时失败：{error}");
@@ -82,63 +80,71 @@ async fn run(store: Arc<ConfigStore>, socket: Option<PathBuf>, port: u16) -> any
     let app = u_fanctl::build_router(state.clone());
     let bound = bind::bind(socket.as_deref(), port).await?;
     match &bound {
-        Bound::Unix { path, .. } => {
-            info!("U-Fanctl {} Socket {}", version::CURRENT, path.display())
-        }
+        Bound::Unix { path, .. } => info!("U-Fanctl {} Socket {}", version::CURRENT, path.display()),
         Bound::Tcp { .. } => warn!("U-Fanctl {} localhost-only TCP {}", version::CURRENT, port),
     }
+
     let shutdown = CancellationToken::new();
     let mut worker = control::spawn(state, shutdown.clone());
-    let signal = {
-        let shutdown = shutdown.clone();
-        async move {
-            shutdown_signal().await;
-            shutdown.cancel();
-        }
+    let server_shutdown = shutdown.clone();
+    let mut server = Box::pin(bind::serve(bound, app, async move {
+        server_shutdown.cancelled().await;
+    }));
+
+    // Prioritize the OS signal when shutdown and worker completion become ready together.
+    enum ExitReason { Signal, Worker(anyhow::Result<()>), Server(std::io::Result<()>) }
+    let reason = tokio::select! {
+        biased;
+        _ = shutdown_signal() => ExitReason::Signal,
+        result = &mut worker => ExitReason::Worker(result.map_err(anyhow::Error::from)),
+        result = &mut server => ExitReason::Server(result),
     };
-    let mut server = Box::pin(bind::serve(bound, app, signal));
-    let server_result = tokio::select! {
-        result = &mut server => result,
-        result = &mut worker => {
-            error!(?result, "温控任务意外结束，终止 API 服务");
+
+    match reason {
+        ExitReason::Signal => {
+            info!("收到停止信号，正在关闭温控服务");
             shutdown.cancel();
-            return Err(anyhow::anyhow!("temperature control worker exited"));
+            if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut server).await.is_err() {
+                warn!("HTTP 服务优雅退出超时");
+            }
+            if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut worker).await.is_err() {
+                warn!("温控任务停止超时，取消异步任务");
+                worker.abort();
+                let _ = worker.await;
+            }
+            info!("U-Fanctl 已正常停止");
+            Ok(())
         }
-    };
-    shutdown.cancel();
-    // Allow the worker to observe cancellation before aborting it.
-    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut worker)
-        .await
-        .is_err()
-    {
-        warn!("温控任务停止超时，强制终止异步任务");
-        worker.abort();
-        let _ = worker.await;
+        ExitReason::Worker(result) => {
+            shutdown.cancel();
+            error!(?result, "温控任务未收到停止信号便结束，终止服务");
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut server).await;
+            Err(anyhow::anyhow!("temperature control worker exited unexpectedly"))
+        }
+        ExitReason::Server(result) => {
+            shutdown.cancel();
+            if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut worker).await.is_err() {
+                worker.abort();
+                let _ = worker.await;
+            }
+            match result {
+                Ok(()) => Err(anyhow::anyhow!("HTTP server exited without shutdown signal")),
+                Err(error) => Err(error.into()),
+            }
+        }
     }
-    server_result.map_err(|error| {
-        error!(error = %error, "服务退出");
-        error
-    })?;
-    Ok(())
 }
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             signal.recv().await;
         }
     };
