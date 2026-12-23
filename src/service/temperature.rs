@@ -172,6 +172,7 @@ mod tests {
 
     #[test]
     fn missing_temperature_is_detected() {
+        let cpu: Option<f64> = None;
         let disk: Option<f64> = Some(35.0);
 
         let result = match (cpu, disk) {
