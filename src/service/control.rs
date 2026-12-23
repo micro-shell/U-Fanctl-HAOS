@@ -501,11 +501,7 @@ mod tests {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
     
-        let first = governor.propose(
-            80,
-            now + Duration::from_secs(1),
-            false,
-        );
+        let first = governor.propose(80, now + Duration::from_secs(1), false);
         assert_eq!(first, Some(60));
     
         handle_result(&mut governor, 60, FanWriteResult::Failed);
@@ -513,11 +509,7 @@ mod tests {
         assert_eq!(governor.last, 50);
         assert!(!governor.primed);
     
-        let second = governor.propose(
-            80,
-            now + Duration::from_secs(2),
-            false,
-        );
+        let second = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(second, Some(80));
     
         handle_result(&mut governor, 80, FanWriteResult::Written);
