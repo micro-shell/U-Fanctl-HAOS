@@ -187,10 +187,7 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
     Some(descriptor[3])
 }
 
-fn ata_status_descriptor(
-    sense: &[u8; SENSE_LENGTH],
-    sense_len: usize,
-) -> Option<&[u8]> {
+fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH], sense_len: usize) -> Option<&[u8]> {
     if sense_len < 8 || sense_len > SENSE_LENGTH {
         return None;
     }
