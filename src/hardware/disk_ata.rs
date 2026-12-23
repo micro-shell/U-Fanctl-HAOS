@@ -330,8 +330,8 @@ mod tests {
         sense[7] = 0x0E;
         sense[8] = ATA_RETURN_DESCRIPTOR;
         sense[9] = ATA_RETURN_DESCRIPTOR_LENGTH as u8;
-        sense[12] = mode;
-        sense[20] = 0x50;
+        sense[13] = mode;
+        sense[21] = 0x50;
 
         sense
     }
