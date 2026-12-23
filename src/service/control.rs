@@ -89,19 +89,6 @@ impl SpeedGovernor {
         }
     }
 
-    fn sync(&mut self, speed: i32, now: Instant) {
-        if speed < 0 {
-            return;
-        }
-
-        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
-        if !self.primed || (speed - self.last).abs() > DEADBAND {
-            self.last = speed;
-            self.last_at = now;
-            self.primed = true;
-        }
-    }
-
     // Pure proposal: never changes confirmed state.
     fn propose(&self, target: i32, now: Instant, critical: bool) -> Option<i32> {
         let target = target.clamp(MIN_SPEED, MAX_SPEED);
@@ -260,12 +247,9 @@ async fn run(state: AppState, shutdown: CancellationToken) {
             match read_snapshot(&state).await {
                 Some(snapshot) => {
                     let now = Instant::now();
-
-                    // The readback is a command register value, NOT RPM.
-                    // Do not use it as independent proof of fan rotation.
-                    if let Some(current) = read_speed(&state).await {
-                        governor.sync(current, now);
-                    }
+                    
+                    // Only confirmed write results may update governor state.
+                    // The SMBus control register is not physical RPM feedback.
 
                     let critical = is_critical(&config, &snapshot);
 
@@ -363,16 +347,6 @@ async fn read_snapshot(state: &AppState) -> Option<Snapshot> {
     tokio::task::spawn_blocking(move || service.read())
         .await
         .ok()
-}
-
-async fn read_speed(state: &AppState) -> Option<i32> {
-    let fan = state.fan.clone();
-
-    let speed = tokio::task::spawn_blocking(move || fan.read_speed())
-        .await
-        .ok()?;
-
-    (speed >= 0).then_some(speed)
 }
 
 async fn set_speed(state: &AppState, percent: i32) -> FanWriteResult {
@@ -528,4 +502,19 @@ mod tests {
         let retry = governor.propose(100, now + Duration::from_secs(2), true);
         assert_eq!(retry, Some(100));
     }
+    
+    #[test]
+    fn failed_write_preserves_confirmed_speed() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+    
+        handle_result(&mut governor, 70, FanWriteResult::Failed);
+    
+        assert_eq!(governor.last, 50);
+        assert!(governor.primed);
+    
+        let retry = governor.propose(80, now + Duration::from_secs(2), false);
+    
+        assert_eq!(retry, Some(70));
+    }    
 }
