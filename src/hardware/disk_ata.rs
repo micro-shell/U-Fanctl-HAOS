@@ -10,6 +10,9 @@ const SG_IO: libc::c_ulong = 0x2285;
 const SG_DXFER_NONE: libc::c_int = -1;
 const SG_DXFER_FROM_DEV: libc::c_int = -3;
 
+// Keep ATA pass-through disabled until hardware-specific validation.
+const ALLOW_ATA_SG_IO: bool = false;
+
 const ATA_PASS_THROUGH_16: u8 = 0x85;
 const ATA_PROTOCOL_NON_DATA: u8 = 2;
 const ATA_PROTOCOL_PIO_DATA_IN: u8 = 3;
@@ -73,6 +76,10 @@ pub fn is_ata(name: &str) -> bool {
 }
 
 pub fn power_state(device: &Path) -> DiskPowerState {
+    if !ALLOW_ATA_SG_IO {
+        return DiskPowerState::Unknown;
+    }
+
     match is_sleeping(device) {
         Some(true) => DiskPowerState::Sleeping,
         Some(false) => DiskPowerState::Awake,
@@ -81,6 +88,10 @@ pub fn power_state(device: &Path) -> DiskPowerState {
 }
 
 pub fn is_sleeping(device: &Path) -> Option<bool> {
+    if !ALLOW_ATA_SG_IO {
+        return None;
+    }
+
     let fd = open_device(device)?;
     let mode = check_power_mode(fd.as_raw_fd())?;
 
@@ -92,8 +103,11 @@ pub fn is_sleeping(device: &Path) -> Option<bool> {
 }
 
 pub fn read_smart_temperature(device: &Path) -> Option<f64> {
-    let fd = open_device(device)?;
+    if !ALLOW_ATA_SG_IO {
+        return None;
+    }
 
+    let fd = open_device(device)?;
     let mode = check_power_mode(fd.as_raw_fd())?;
 
     if classify_power_mode(mode) != DiskPowerState::Awake {
@@ -177,7 +191,6 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
     }
 
     let descriptor = ata_status_descriptor(&sense, outcome.sense_len)?;
-
     let ata_status = descriptor[11];
 
     if ata_status & (ATA_STATUS_ERR | ATA_STATUS_DF | ATA_STATUS_BSY) != 0 {
@@ -187,7 +200,10 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
     Some(descriptor[3])
 }
 
-fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH], sense_len: usize) -> Option<&[u8]> {
+fn ata_status_descriptor(
+    sense: &[u8; SENSE_LENGTH],
+    sense_len: usize,
+) -> Option<&[u8]> {
     if sense_len < 8 || sense_len > SENSE_LENGTH {
         return None;
     }
@@ -290,6 +306,7 @@ fn sg_io(
     header.sbp = sense.as_mut_ptr() as *mut libc::c_void;
     header.timeout = 5000;
 
+    // SAFETY: all pointers remain valid during this ioctl call.
     let result = unsafe { libc::ioctl(fd, SG_IO as _, &mut header) };
 
     if result < 0 {
@@ -307,11 +324,13 @@ fn sg_io(
 fn open_device(path: &Path) -> Option<OwnedFd> {
     let path = CString::new(path.as_os_str().to_str()?).ok()?;
 
+    // SAFETY: path is a valid NUL-terminated C string.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
 
     if fd < 0 {
         None
     } else {
+        // SAFETY: fd was returned by open().
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
@@ -350,6 +369,19 @@ mod tests {
     }
 
     #[test]
+    fn ata_sg_io_is_disabled() {
+        assert!(!ALLOW_ATA_SG_IO);
+
+        assert_eq!(
+            power_state(Path::new("/dev/sda")),
+            DiskPowerState::Unknown
+        );
+
+        assert_eq!(is_sleeping(Path::new("/dev/sda")), None);
+        assert_eq!(read_smart_temperature(Path::new("/dev/sda")), None);
+    }
+
+    #[test]
     fn classifies_known_power_modes() {
         assert_eq!(classify_power_mode(0x00), DiskPowerState::Sleeping);
         assert_eq!(classify_power_mode(0x80), DiskPowerState::Sleeping);
@@ -360,7 +392,6 @@ mod tests {
     #[test]
     fn parses_valid_ata_descriptor() {
         let sense = valid_sense(0xFF);
-
         let descriptor = ata_status_descriptor(&sense, 22).unwrap();
 
         assert_eq!(descriptor[3], 0xFF);
@@ -370,7 +401,6 @@ mod tests {
     #[test]
     fn rejects_truncated_sense() {
         let sense = valid_sense(0xFF);
-
         assert!(ata_status_descriptor(&sense, 12).is_none());
     }
 
