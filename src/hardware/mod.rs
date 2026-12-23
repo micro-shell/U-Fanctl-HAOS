@@ -68,9 +68,21 @@ fn read_temperature(device: &DiskDevice) -> Option<f64> {
     let is_ata = disk_ata::is_ata(&device.name);
 
     // 休眠中的 ATA 盘会被任何温度读取（hwmon 或 SMART）唤醒，因此先查电源模式再决定是否继续
-    if is_ata && disk_ata::is_sleeping(Path::new(&device.device)) == Some(true) {
-        debug!(device = %device.device, "磁盘处于休眠状态，跳过温度读取");
-        return None;
+    if is_ata {
+        match disk_ata::power_state(Path::new(&device.device)) {
+            disk_ata::DiskPowerState::Awake => {}
+            disk_ata::DiskPowerState::Sleeping => {
+                debug!(device = %device.device, "磁盘休眠，跳过温度读取");
+                return None;
+            }
+            disk_ata::DiskPowerState::Unknown => {
+                tracing::warn!(
+                    device = %device.device,
+                    "磁盘电源状态未知，跳过可能唤醒磁盘的温度读取"
+                );
+                return None;
+            }
+        }
     }
 
     if let Some(temperature) = disk_hwmon::read_temperature(&device.name) {
