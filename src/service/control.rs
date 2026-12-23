@@ -143,8 +143,8 @@ impl SpeedGovernor {
     }
     
     fn write_failed(&mut self) {
-    // Preserve the last confirmed command and ramp history.
-    // The next normal cycle can retry without jumping to target.
+        // Preserve the last confirmed command and ramp history.
+        // The next normal cycle can retry without jumping to target.
     }
 }
 
@@ -501,7 +501,7 @@ mod tests {
         assert!(!is_critical(&config, &snapshot(80.0)));
     }
 
-    #[test]
+   #[test]
     fn failed_write_can_be_retried() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
@@ -509,11 +509,23 @@ mod tests {
         assert_eq!(first, Some(60));
         handle_result(&mut governor, 60, FanWriteResult::Failed);
         assert_eq!(governor.last, 50);
-        assert!(!governor.primed);
-        let second = governor.propose(80, now + Duration::from_secs(2), false);
-        assert_eq!(second, Some(80));
-        handle_result(&mut governor, 80, FanWriteResult::Written);
-        assert_eq!(governor.last, 80);
         assert!(governor.primed);
+        let second = governor.propose(80, now + Duration::from_secs(2), false);
+        assert_eq!(second, Some(70));
+        handle_result(&mut governor, 70, FanWriteResult::Written);
+        assert_eq!(governor.last, 70);
+        assert!(governor.primed);
+    }
+
+    #[test]
+    fn critical_retry_bypasses_ramp_after_failure() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+        let first = governor.propose(100, now + Duration::from_secs(1), true);
+        assert_eq!(first, Some(100));
+        handle_result(&mut governor, 100, FanWriteResult::Failed);
+        assert_eq!(governor.last, 50);
+        let retry = governor.propose(100, now + Duration::from_secs(2), true);
+        assert_eq!(retry, Some(100));
     }
 }
