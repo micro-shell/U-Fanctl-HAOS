@@ -57,10 +57,7 @@ impl DiskSensor for FakeDisk {
         }
     }
 
-    fn read_statuses(
-        &self,
-        devices: &[DiskDevice],
-    ) -> HashMap<String, DiskTemperatureStatus> {
+    fn read_statuses(&self, devices: &[DiskDevice]) -> HashMap<String, DiskTemperatureStatus> {
         let status = *self.status.lock().unwrap();
 
         devices
