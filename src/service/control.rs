@@ -1,3 +1,4 @@
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,7 +132,6 @@ impl SpeedGovernor {
 
     fn write_failed(&mut self) {
         // Preserve the last confirmed command and ramp history.
-        // The next normal cycle can retry without jumping to target.
     }
 }
 
@@ -184,6 +184,36 @@ fn is_critical(config: &AppConfig, snapshot: &Snapshot) -> bool {
     })
 }
 
+fn select_target(
+    config: &AppConfig,
+    snapshot: Option<&Snapshot>,
+    history: &mut SpeedHistory,
+    now: Instant,
+) -> (i32, bool) {
+    let critical = snapshot
+        .map(|snapshot| is_critical(config, snapshot))
+        .unwrap_or(true);
+
+    if critical {
+        history.reset();
+        return (MAX_SPEED, true);
+    }
+
+    if config.control.manual {
+        history.reset();
+        return (
+            config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED),
+            true,
+        );
+    }
+
+    let target = snapshot
+        .and_then(|snapshot| next_speed_at(config, snapshot, history, now))
+        .unwrap_or(MAX_SPEED);
+
+    (target, false)
+}
+
 pub fn interval_seconds(interval: i32) -> u64 {
     interval.clamp(1, 60) as u64
 }
@@ -207,6 +237,7 @@ async fn run(state: AppState, shutdown: CancellationToken) {
     if let Some(speed) = startup_speed {
         governor.commit(speed, Instant::now());
     }
+
     let mut last_retry = Instant::now();
 
     loop {
@@ -239,45 +270,26 @@ async fn run(state: AppState, shutdown: CancellationToken) {
             continue;
         }
 
-        if config.control.manual {
-            history.reset();
+        // Temperature safety takes priority over manual mode.
+        let snapshot = read_snapshot(&state).await;
+        let now = Instant::now();
 
-            let target = config.control.manual_speed.clamp(MIN_SPEED, MAX_SPEED);
+        let (target, bypass_ramp) =
+            select_target(&config, snapshot.as_ref(), &mut history, now);
 
-            if let Some(speed) = governor.propose(target, Instant::now(), true) {
-                let result = set_speed(&state, speed).await;
-                handle_result(&mut governor, speed, result);
-            }
-        } else {
-            match read_snapshot(&state).await {
-                Some(snapshot) => {
-                    let now = Instant::now();
-                    // Only confirmed write results may update governor state.
-                    // The SMBus control register is not physical RPM feedback.
+        if snapshot.is_none() {
+            error!("温度采集任务失败，请求安全速度");
+        } else if snapshot
+            .as_ref()
+            .map(|value| is_critical(&config, value))
+            .unwrap_or(false)
+        {
+            warn!("温度无效或超过临界值，请求安全速度");
+        }
 
-                    let critical = is_critical(&config, &snapshot);
-
-                    let target = if critical {
-                        history.reset();
-                        MAX_SPEED
-                    } else {
-                        next_speed_at(&config, &snapshot, &mut history, now).unwrap_or(MAX_SPEED)
-                    };
-
-                    if let Some(speed) = governor.propose(target, now, critical) {
-                        let result = set_speed(&state, speed).await;
-                        handle_result(&mut governor, speed, result);
-                    }
-                }
-                None => {
-                    error!("温度采集任务失败，进入安全控制请求");
-                    history.reset();
-
-                    let speed = MAX_SPEED;
-                    let result = set_speed(&state, speed).await;
-                    handle_result(&mut governor, speed, result);
-                }
-            }
+        if let Some(speed) = governor.propose(target, now, bypass_ramp) {
+            let result = set_speed(&state, speed).await;
+            handle_result(&mut governor, speed, result);
         }
 
         if sleep_or_shutdown(interval, &shutdown).await {
@@ -492,13 +504,17 @@ mod tests {
     fn failed_write_can_be_retried() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
+
         let first = governor.propose(80, now + Duration::from_secs(1), false);
         assert_eq!(first, Some(60));
+
         handle_result(&mut governor, 60, FanWriteResult::Failed);
         assert_eq!(governor.last, 50);
         assert!(governor.primed);
+
         let second = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(second, Some(70));
+
         handle_result(&mut governor, 70, FanWriteResult::Written);
         assert_eq!(governor.last, 70);
         assert!(governor.primed);
@@ -508,10 +524,13 @@ mod tests {
     fn critical_retry_bypasses_ramp_after_failure() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
+
         let first = governor.propose(100, now + Duration::from_secs(1), true);
         assert_eq!(first, Some(100));
+
         handle_result(&mut governor, 100, FanWriteResult::Failed);
         assert_eq!(governor.last, 50);
+
         let retry = governor.propose(100, now + Duration::from_secs(2), true);
         assert_eq!(retry, Some(100));
     }
@@ -520,9 +539,12 @@ mod tests {
     fn failed_write_preserves_confirmed_speed() {
         let now = Instant::now();
         let mut governor = SpeedGovernor::new_at(50, now);
+
         handle_result(&mut governor, 70, FanWriteResult::Failed);
+
         assert_eq!(governor.last, 50);
         assert!(governor.primed);
+
         let retry = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(retry, Some(70));
     }
@@ -544,5 +566,112 @@ mod tests {
         let governor = SpeedGovernor::new(MAX_SPEED);
 
         assert!(!governor.primed);
+    }
+
+    #[test]
+    fn manual_failure_overrides_manual_speed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let now = Instant::now();
+        let mut history = SpeedHistory::default();
+
+        let (target, bypass) =
+            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+
+        assert_eq!(target, MAX_SPEED);
+        assert!(bypass);
+    }
+
+    #[test]
+    fn manual_recovers_after_temperature_returns() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let now = Instant::now();
+        let mut history = SpeedHistory::default();
+
+        let (failed_target, _) =
+            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+
+        let (recovered_target, bypass) =
+            select_target(&config, Some(&snapshot(40.0)), &mut history, now);
+
+        assert_eq!(failed_target, MAX_SPEED);
+        assert_eq!(recovered_target, 30);
+        assert!(bypass);
+    }
+
+    #[test]
+    fn missing_snapshot_overrides_manual_speed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let now = Instant::now();
+        let mut history = SpeedHistory::default();
+
+        let (target, bypass) = select_target(&config, None, &mut history, now);
+
+        assert_eq!(target, MAX_SPEED);
+        assert!(bypass);
+    }
+
+    #[test]
+    fn confirmed_max_speed_is_not_repeated() {
+        let now = Instant::now();
+        let governor = SpeedGovernor::new_at(MAX_SPEED, now);
+
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_max_speed_request_is_retried() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(30, now);
+
+        assert_eq!(governor.propose(MAX_SPEED, now, true), Some(MAX_SPEED));
+
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Failed);
+
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
+            Some(MAX_SPEED)
+        );
+    }
+
+    #[test]
+    fn simulated_max_speed_is_not_confirmed() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(30, now);
+
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Simulated);
+
+        assert_eq!(governor.last, 30);
+
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
+            Some(MAX_SPEED)
+        );
+    }
+
+    #[test]
+    fn unavailable_fan_can_request_speed_after_recovery() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(30, now);
+
+        handle_result(&mut governor, MAX_SPEED, FanWriteResult::Unavailable);
+
+        assert!(!governor.primed);
+
+        assert_eq!(
+            governor.propose(MAX_SPEED, now + Duration::from_secs(1), true),
+            Some(MAX_SPEED)
+        );
     }
 }
