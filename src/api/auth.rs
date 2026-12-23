@@ -1,34 +1,29 @@
 use axum::extract::Request;
+use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::api::error::Problem;
-
-pub const USER_ID_HEADER: &str = "X-Trim-Userid";
-pub const IS_ADMIN_HEADER: &str = "X-Trim-Isadmin";
-
+// HAOS transition: reject untrusted FnOS identity headers.
+// Configure a long random token via UFANCTL_API_TOKEN in the service environment.
+// A future trusted Ingress proxy must inject the token and strip any incoming Authorization header.
 pub async fn require_gateway_admin(request: Request, next: Next) -> Response {
-    let user_id = request
-        .headers()
-        .get(USER_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let expected = match std::env::var("UFANCTL_API_TOKEN") {
+        Ok(value) if value.len() >= 32 && value.is_ascii() => value,
+        _ => return (StatusCode::SERVICE_UNAVAILABLE, "API authentication not configured").into_response(),
+    };
+    let supplied = request.headers().get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-
-    if user_id.is_empty() {
-        return Problem::unauthorized("gateway_required", "请从飞牛 fnOS 桌面打开应用")
-            .into_response();
+    // Compare full lengths and all bytes without early exit.
+    let a = expected.as_bytes();
+    let b = supplied.as_bytes();
+    let mut difference = a.len() ^ b.len();
+    for i in 0..a.len() {
+        difference |= (a[i] ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
-
-    let is_admin = request
-        .headers()
-        .get(IS_ADMIN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    if !is_admin {
-        return Problem::forbidden("admin_required", "仅管理员可执行该操作").into_response();
+    if difference != 0 {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-
     next.run(request).await
 }
