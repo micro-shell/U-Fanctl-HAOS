@@ -1,3 +1,4 @@
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -213,11 +214,30 @@ fn select_target(
     (target, false)
 }
 
-// Startup manual speed must pass the same temperature safety gate.
+// Startup manual speed must pass the temperature safety gate.
 fn startup_manual_target(config: &AppConfig, snapshot: Option<&Snapshot>) -> i32 {
     let mut history = SpeedHistory::default();
     let (target, _) = select_target(config, snapshot, &mut history, Instant::now());
     target
+}
+
+// A lower startup speed requires a previously confirmed MAX_SPEED write.
+fn startup_speed_target(
+    config: &AppConfig,
+    snapshot: Option<&Snapshot>,
+    confirmed_speed: Option<i32>,
+) -> Option<i32> {
+    let target = startup_manual_target(config, snapshot);
+
+    if target < MAX_SPEED && confirmed_speed != Some(MAX_SPEED) {
+        return None;
+    }
+
+    if confirmed_speed == Some(target) {
+        return None;
+    }
+
+    Some(target)
 }
 
 pub fn interval_seconds(interval: i32) -> u64 {
@@ -279,7 +299,8 @@ async fn run(state: AppState, shutdown: CancellationToken) {
         let snapshot = read_snapshot(&state).await;
         let now = Instant::now();
 
-        let (target, bypass_ramp) = select_target(&config, snapshot.as_ref(), &mut history, now);
+        let (target, bypass_ramp) =
+            select_target(&config, snapshot.as_ref(), &mut history, now);
 
         if snapshot.is_none() {
             error!("温度采集任务失败，请求安全速度");
@@ -362,21 +383,18 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
 
     if config.control.manual {
         let snapshot = read_snapshot(state).await;
-        let target = startup_manual_target(&config, snapshot.as_ref());
+        let target = startup_speed_target(&config, snapshot.as_ref(), confirmed_speed);
 
-        if target == MAX_SPEED {
-            warn!("启动阶段温度异常或达到安全速度，保持最大速度请求");
-        }
-
-        // If startup MAX_SPEED was already confirmed, avoid a duplicate write.
-        if confirmed_speed != Some(target) {
+        if let Some(target) = target {
             let result = set_speed(state, target).await;
 
             if result == FanWriteResult::Written {
                 confirmed_speed = Some(target);
             } else {
-                warn!(?result, "启动手动速度未确认写入");
+                warn!(?result, "启动阶段速度请求未确认写入");
             }
+        } else {
+            info!("启动阶段未授权降速或无需重复写入");
         }
     }
 
@@ -594,7 +612,8 @@ mod tests {
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (target, bypass) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (target, bypass) =
+            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         assert_eq!(target, MAX_SPEED);
         assert!(bypass);
@@ -609,7 +628,8 @@ mod tests {
         let now = Instant::now();
         let mut history = SpeedHistory::default();
 
-        let (failed_target, _) = select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
+        let (failed_target, _) =
+            select_target(&config, Some(&snapshot(-1.0)), &mut history, now);
 
         let (recovered_target, bypass) =
             select_target(&config, Some(&snapshot(40.0)), &mut history, now);
@@ -717,7 +737,10 @@ mod tests {
         config.control.manual = true;
         config.control.manual_speed = 30;
 
-        assert_eq!(startup_manual_target(&config, Some(&snapshot(40.0))), 30);
+        assert_eq!(
+            startup_manual_target(&config, Some(&snapshot(40.0))),
+            30
+        );
     }
 
     #[test]
@@ -748,5 +771,107 @@ mod tests {
         handle_result(&mut governor, MAX_SPEED, FanWriteResult::Failed);
 
         assert!(!governor.primed);
+    }
+
+    #[test]
+    fn startup_rejects_lower_speed_without_confirmed_max() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(40.0)), None),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_allows_lower_speed_after_confirmed_max() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(40.0)), Some(MAX_SPEED)),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn startup_failure_retries_max_if_unconfirmed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(-1.0)), None),
+            Some(MAX_SPEED)
+        );
+    }
+
+    #[test]
+    fn startup_does_not_repeat_confirmed_max() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(-1.0)), Some(MAX_SPEED)),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_simulated_result_cannot_authorize_lower_speed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let confirmed = if FanWriteResult::Simulated == FanWriteResult::Written {
+            Some(MAX_SPEED)
+        } else {
+            None
+        };
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_failed_result_cannot_authorize_lower_speed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let confirmed = if FanWriteResult::Failed == FanWriteResult::Written {
+            Some(MAX_SPEED)
+        } else {
+            None
+        };
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_unavailable_result_cannot_authorize_lower_speed() {
+        let mut config = config();
+        config.control.manual = true;
+        config.control.manual_speed = 30;
+
+        let confirmed = if FanWriteResult::Unavailable == FanWriteResult::Written {
+            Some(MAX_SPEED)
+        } else {
+            None
+        };
+
+        assert_eq!(
+            startup_speed_target(&config, Some(&snapshot(40.0)), confirmed),
+            None
+        );
     }
 }
