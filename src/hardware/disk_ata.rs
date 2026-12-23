@@ -116,10 +116,7 @@ fn read_smart_data(fd: libc::c_int) -> Option<f64> {
         &mut sense,
     )?;
 
-    if outcome.status != 0
-        || outcome.host_status != 0
-        || outcome.driver_status != 0
-    {
+    if outcome.status != 0 || outcome.host_status != 0 || outcome.driver_status != 0 {
         return None;
     }
 
@@ -143,14 +140,7 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
 
     let mut sense = [0u8; SENSE_LENGTH];
 
-    let outcome = sg_io(
-        fd,
-        &cdb,
-        SG_DXFER_NONE,
-        std::ptr::null_mut(),
-        0,
-        &mut sense,
-    )?;
+    let outcome = sg_io(fd, &cdb, SG_DXFER_NONE, std::ptr::null_mut(), 0, &mut sense)?;
 
     // CHECK CONDITION 可能是请求 ATA 返回描述符的正常结果，
     // 因此不能简单要求 status == 0。
@@ -301,9 +291,7 @@ mod tests {
 
     #[test]
     fn missing_device_is_unknown() {
-        let state = power_state(Path::new(
-            "/nonexistent-hs201p-test-device",
-        ));
+        let state = power_state(Path::new("/nonexistent-hs201p-test-device"));
 
         assert_eq!(state, DiskPowerState::Unknown);
     }
