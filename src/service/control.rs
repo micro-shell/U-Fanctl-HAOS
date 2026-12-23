@@ -495,4 +495,35 @@ mod tests {
         assert!(is_critical(&config, &snapshot(-1.0)));
         assert!(!is_critical(&config, &snapshot(80.0)));
     }
+
+    #[test]
+    fn failed_write_can_be_retried() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new_at(50, now);
+    
+        let first = governor.propose(
+            80,
+            now + Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(first, Some(60));
+    
+        handle_result(&mut governor, 60, FanWriteResult::Failed);
+    
+        assert_eq!(governor.last, 50);
+        assert!(!governor.primed);
+    
+        let second = governor.propose(
+            80,
+            now + Duration::from_secs(2),
+            false,
+        );
+        assert_eq!(second, Some(80));
+    
+        handle_result(&mut governor, 80, FanWriteResult::Written);
+    
+        assert_eq!(governor.last, 80);
+        assert!(governor.primed);
+    }
 }
+
