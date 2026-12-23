@@ -104,7 +104,12 @@ async fn real_control_loop_retries_max_before_manual_speed() {
     let observed = tokio::time::timeout(Duration::from_secs(12), async {
         let mut commands = Vec::new();
         for _ in 0..3 {
-            commands.push(receiver.recv().await.expect("control task stopped sending commands"));
+            commands.push(
+                receiver
+                    .recv()
+                    .await
+                    .expect("control task stopped sending commands"),
+            );
         }
         commands
     })
