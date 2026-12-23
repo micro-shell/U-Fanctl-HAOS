@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::config::ConfigStore;
-use crate::domain::temperature::{DiskReading, Snapshot};
+use crate::domain::temperature::{
+    DiskReading, DiskTemperatureStatus, Snapshot,
+};
 use crate::hardware::{CpuSensor, DiskDevice, DiskSensor};
 
 const CPU_CACHE: Duration = Duration::from_secs(1);
@@ -14,6 +17,7 @@ struct Cache {
     cpu: Option<f64>,
     cpu_at: Option<Instant>,
     disks: Vec<DiskReading>,
+    disk_statuses: HashMap<String, DiskTemperatureStatus>,
     disks_at: Option<Instant>,
 }
 
@@ -38,6 +42,7 @@ impl TemperatureService {
                 cpu: None,
                 cpu_at: None,
                 disks: Vec::new(),
+                disk_statuses: HashMap::new(),
                 disks_at: None,
             }),
         }
@@ -45,23 +50,31 @@ impl TemperatureService {
 
     pub fn read(&self) -> Snapshot {
         let mut cache = self.cache.lock();
-        let cpu = self.cpu_temperature(&mut cache);
+        let cpu = self.cpu_temperature(&mut cache)
+            .filter(|t| t.is_finite() && *t >= 0.0);
 
         let settings = self.config.current().temperature.clone();
-        // 只有 disk / max 控温源才需要磁盘温度，其余情况跳过采集以免唤醒休眠中的硬盘
         let with_disks = matches!(settings.source.as_str(), "disk" | "max");
+
         let disks = self.disk_readings(&mut cache, with_disks);
-        let disk_temperature = resolve_disk_temperature(&disks, &settings.disk_device);
+
+        let disk_status = if with_disks {
+            resolve_disk_status(
+                &disks,
+                &cache.disk_statuses,
+                &settings.disk_device,
+            )
+        } else {
+            DiskTemperatureStatus::Unavailable
+        };
+
+        let disk_temperature = disk_status.temperature();
 
         let control_temperature = match settings.source.as_str() {
-            "disk" => disk_temperature.filter(|t| t.is_finite() && *t >= 0.0),
-            "max" => match (cpu, disk_temperature) {
-                (Some(c), Some(d)) if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 => {
-                    Some(c.max(d))
-                }
-                _ => None,
-            },
-            _ => cpu.filter(|t| t.is_finite() && *t >= 0.0),
+            "cpu" => cpu,
+            "disk" => disk_temperature,
+            "max" => resolve_max_temperature(cpu, disk_status),
+            _ => None,
         };
 
         Snapshot {
@@ -75,7 +88,6 @@ impl TemperatureService {
 
     pub fn disks(&self) -> Vec<DiskReading> {
         let mut cache = self.cache.lock();
-        // 磁盘列表接口是用户主动触发的一次性查询，始终读取温度
         self.disk_readings(&mut cache, true)
     }
 
@@ -93,7 +105,11 @@ impl TemperatureService {
         cache.cpu
     }
 
-    fn disk_readings(&self, cache: &mut Cache, with_temperatures: bool) -> Vec<DiskReading> {
+    fn disk_readings(
+        &self,
+        cache: &mut Cache,
+        with_temperatures: bool,
+    ) -> Vec<DiskReading> {
         if !with_temperatures {
             return Vec::new();
         }
@@ -107,12 +123,14 @@ impl TemperatureService {
         }
 
         let devices = self.disk.list_devices();
-        let temperatures = self.disk.read_temperatures(&devices);
+        let statuses = self.disk.read_statuses(&devices);
 
         cache.disks = devices
             .into_iter()
-            .map(|device| to_reading(device, &temperatures))
+            .map(|device| to_reading(device, &statuses))
             .collect();
+
+        cache.disk_statuses = statuses;
         cache.disks_at = Some(now);
 
         cache.disks.clone()
@@ -121,9 +139,12 @@ impl TemperatureService {
 
 fn to_reading(
     device: DiskDevice,
-    temperatures: &std::collections::HashMap<String, f64>,
+    statuses: &HashMap<String, DiskTemperatureStatus>,
 ) -> DiskReading {
-    let temperature = temperatures.get(&device.device).copied();
+    let temperature = statuses
+        .get(&device.device)
+        .copied()
+        .and_then(DiskTemperatureStatus::temperature);
 
     DiskReading {
         device: device.device,
@@ -134,30 +155,71 @@ fn to_reading(
     }
 }
 
-fn resolve_disk_temperature(disks: &[DiskReading], selected: &str) -> Option<f64> {
+fn resolve_disk_status(
+    disks: &[DiskReading],
+    statuses: &HashMap<String, DiskTemperatureStatus>,
+    selected: &str,
+) -> DiskTemperatureStatus {
     if disks.is_empty() {
-        return None;
+        return DiskTemperatureStatus::Unavailable;
     }
 
     if !selected.is_empty() {
-        if let Some(disk) = disks.iter().find(|disk| disk.device == selected) {
-            if disk.temperature.is_some() {
-                return disk.temperature;
+        return disks
+            .iter()
+            .find(|disk| disk.device == selected)
+            .and_then(|disk| statuses.get(&disk.device).copied())
+            .unwrap_or(DiskTemperatureStatus::Unavailable);
+    }
+
+    let mut maximum: Option<f64> = None;
+    let mut sleeping_count = 0;
+
+    for disk in disks {
+        let status = statuses
+            .get(&disk.device)
+            .copied()
+            .unwrap_or(DiskTemperatureStatus::Unavailable);
+
+        match status {
+            DiskTemperatureStatus::Valid(value)
+                if value.is_finite() && value >= 0.0 =>
+            {
+                maximum = Some(maximum.map_or(value, |old| old.max(value)));
+            }
+            DiskTemperatureStatus::Sleeping => {
+                sleeping_count += 1;
+            }
+            _ => {
+                return DiskTemperatureStatus::Unavailable;
             }
         }
     }
 
-    disks
-        .iter()
-        .filter_map(|disk| disk.temperature)
-        .reduce(f64::max)
+    if let Some(value) = maximum {
+        DiskTemperatureStatus::Valid(value)
+    } else if sleeping_count == disks.len() {
+        DiskTemperatureStatus::Sleeping
+    } else {
+        DiskTemperatureStatus::Unavailable
+    }
 }
 
-fn max_optional(left: Option<f64>, right: Option<f64>) -> Option<f64> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (None, None) => None,
+fn resolve_max_temperature(
+    cpu: Option<f64>,
+    disk: DiskTemperatureStatus,
+) -> Option<f64> {
+    let cpu = cpu.filter(|t| t.is_finite() && *t >= 0.0)?;
+
+    match disk {
+        DiskTemperatureStatus::Valid(value)
+            if value.is_finite() && value >= 0.0 =>
+        {
+            Some(cpu.max(value))
+        }
+        DiskTemperatureStatus::Sleeping => Some(cpu),
+        DiskTemperatureStatus::Unavailable => None,
+        _ => None,
     }
 }
 
@@ -165,23 +227,150 @@ fn max_optional(left: Option<f64>, right: Option<f64>) -> Option<f64> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn max_mode_requires_both_temperatures() {
-        assert_eq!(max_optional(Some(40.0), Some(45.0)), Some(45.0));
+    fn disk(device: &str) -> DiskReading {
+        DiskReading {
+            device: device.to_string(),
+            model: String::new(),
+            serial: String::new(),
+            size_bytes: 0,
+            temperature: None,
+        }
     }
 
     #[test]
-    fn missing_temperature_is_detected() {
-        let cpu: Option<f64> = None;
-        let disk: Option<f64> = Some(35.0);
+    fn max_uses_highest_valid_temperature() {
+        assert_eq!(
+            resolve_max_temperature(
+                Some(40.0),
+                DiskTemperatureStatus::Valid(45.0),
+            ),
+            Some(45.0)
+        );
+    }
 
-        let result = match (cpu, disk) {
-            (Some(c), Some(d)) if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 => {
-                Some(c.max(d))
-            }
-            _ => None,
-        };
+    #[test]
+    fn sleeping_disk_uses_cpu_temperature() {
+        assert_eq!(
+            resolve_max_temperature(
+                Some(40.0),
+                DiskTemperatureStatus::Sleeping,
+            ),
+            Some(40.0)
+        );
+    }
 
-        assert_eq!(result, None);
+    #[test]
+    fn unavailable_disk_triggers_failure() {
+        assert_eq!(
+            resolve_max_temperature(
+                Some(40.0),
+                DiskTemperatureStatus::Unavailable,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_cpu_triggers_failure() {
+        assert_eq!(
+            resolve_max_temperature(
+                None,
+                DiskTemperatureStatus::Valid(35.0),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_cpu_triggers_failure() {
+        assert_eq!(
+            resolve_max_temperature(
+                Some(f64::NAN),
+                DiskTemperatureStatus::Sleeping,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn all_disks_sleeping_returns_sleeping() {
+        let disks = vec![disk("/dev/sda"), disk("/dev/sdb")];
+        let statuses = HashMap::from([
+            (
+                "/dev/sda".to_string(),
+                DiskTemperatureStatus::Sleeping,
+            ),
+            (
+                "/dev/sdb".to_string(),
+                DiskTemperatureStatus::Sleeping,
+            ),
+        ]);
+
+        assert_eq!(
+            resolve_disk_status(&disks, &statuses, ""),
+            DiskTemperatureStatus::Sleeping
+        );
+    }
+
+    #[test]
+    fn active_disk_failure_is_not_hidden() {
+        let disks = vec![disk("/dev/sda"), disk("/dev/sdb")];
+        let statuses = HashMap::from([
+            (
+                "/dev/sda".to_string(),
+                DiskTemperatureStatus::Valid(38.0),
+            ),
+            (
+                "/dev/sdb".to_string(),
+                DiskTemperatureStatus::Unavailable,
+            ),
+        ]);
+
+        assert_eq!(
+            resolve_disk_status(&disks, &statuses, ""),
+            DiskTemperatureStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn sleeping_disk_does_not_hide_valid_disk() {
+        let disks = vec![disk("/dev/sda"), disk("/dev/sdb")];
+        let statuses = HashMap::from([
+            (
+                "/dev/sda".to_string(),
+                DiskTemperatureStatus::Sleeping,
+            ),
+            (
+                "/dev/sdb".to_string(),
+                DiskTemperatureStatus::Valid(42.0),
+            ),
+        ]);
+
+        assert_eq!(
+            resolve_disk_status(&disks, &statuses, ""),
+            DiskTemperatureStatus::Valid(42.0)
+        );
+    }
+
+    #[test]
+    fn selected_missing_disk_does_not_fallback() {
+        let disks = vec![disk("/dev/sda")];
+        let statuses = HashMap::from([(
+            "/dev/sda".to_string(),
+            DiskTemperatureStatus::Valid(40.0),
+        )]);
+
+        assert_eq!(
+            resolve_disk_status(&disks, &statuses, "/dev/sdb"),
+            DiskTemperatureStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn empty_disk_list_is_unavailable() {
+        assert_eq!(
+            resolve_disk_status(&[], &HashMap::new(), ""),
+            DiskTemperatureStatus::Unavailable
+        );
     }
 }
