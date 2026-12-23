@@ -992,4 +992,44 @@ mod tests {
         assert!(lock.pending);
         assert_eq!(lock.target(30), MAX_SPEED);
     }
+
+    #[tokio::test]
+    async fn async_control_loop_retries_safe_speed_before_manual() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new(MAX_SPEED);
+        let mut lock = SafetyLock::from_startup(&governor);
+        let mut history = SpeedHistory::default();
+        let config = manual_config();
+
+        let writes = [
+            FanWriteResult::Failed,
+            FanWriteResult::Written,
+            FanWriteResult::Written,
+        ];
+
+        let mut commands = Vec::new();
+
+        for result in writes {
+            let snapshot = snapshot(40.0);
+
+            let (normal_target, bypass) =
+                select_target(&config, Some(&snapshot), &mut history, now);
+
+            lock.observe(false, &governor);
+
+            let target = lock.target(normal_target);
+
+            if let Some(speed) = governor.propose(target, now, bypass || lock.pending) {
+                commands.push(speed);
+                tokio::task::yield_now().await;
+
+                handle_result(&mut governor, speed, result);
+                lock.confirmed(speed, result);
+            }
+        }
+
+        assert_eq!(commands, vec![MAX_SPEED, MAX_SPEED, 30]);
+        assert!(!lock.pending);
+        assert_eq!(governor.last, 30);
+    }
 }
