@@ -201,7 +201,6 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
 }
 
 fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH], sense_len: usize) -> Option<&[u8]> {
-
     let response_code = sense[0] & 0x7F;
 
     if response_code != 0x72 && response_code != 0x73 {
