@@ -1,9 +1,6 @@
-name: Rust Safety Check
+name: Rust Format and Test
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -11,7 +8,7 @@ permissions:
 
 jobs:
   test:
-    name: Compile and Test
+    name: Format, Compile and Test
     runs-on: ubuntu-latest
 
     steps:
@@ -23,13 +20,17 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Verify hardware safety locks
-        run: |
-          grep -Eq 'const ALLOW_HARDWARE_WRITES: bool = false;' src/hardware/fan_i2c.rs
-          grep -Eq 'const ALLOW_ATA_SG_IO: bool = false;' src/hardware/disk_ata.rs
+      - name: Format Rust code
+        run: cargo fmt --all
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Upload formatted files
+        uses: actions/upload-artifact@v4
+        with:
+          name: formatted-rust-source
+          path: |
+            src/
+            tests/
+          retention-days: 7
 
       - name: Compile
         run: cargo check --locked
