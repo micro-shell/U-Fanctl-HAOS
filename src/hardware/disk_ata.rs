@@ -21,6 +21,14 @@ const SMART_LBA_MID: u16 = 0x4F;
 const SMART_LBA_HIGH: u16 = 0xC2;
 
 const SENSE_LENGTH: usize = 32;
+const POWER_MODE_STANDBY: u8 = 0x00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskPowerState {
+    Sleeping,
+    Awake,
+    Unknown,
+}
 
 #[repr(C)]
 struct SgIoHdr {
@@ -58,18 +66,24 @@ pub fn is_ata(name: &str) -> bool {
     name.starts_with("sd") || name.starts_with("hd")
 }
 
-const POWER_MODE_STANDBY: u8 = 0x00;
+/// ATA 磁盘电源状态。
+/// 无法读取或无法可靠解析时返回 Unknown。
+pub fn power_state(device: &Path) -> DiskPowerState {
+    match is_sleeping(device) {
+        Some(true) => DiskPowerState::Sleeping,
+        Some(false) => DiskPowerState::Awake,
+        None => DiskPowerState::Unknown,
+    }
+}
 
-/// CHECK POWER MODE 为 0x00 表示 standby 或 sleep。
-/// 该命令本身不会唤醒磁盘，但后续的 hwmon/SMART 温度读取可能会。
-/// 无法判定电源模式（如 USB 桥不支持 SAT）时返回 None。
+/// 保留原接口，避免影响现有调用者。
 pub fn is_sleeping(device: &Path) -> Option<bool> {
     let fd = open_device(device)?;
     let mode = check_power_mode(fd.as_raw_fd())?;
     Some(mode == POWER_MODE_STANDBY)
 }
 
-/// 读取 SMART 数据中的温度，调用方需先确认磁盘未处于休眠状态。
+/// 调用方应先确认磁盘处于 Awake 状态。
 pub fn read_smart_temperature(device: &Path) -> Option<f64> {
     let fd = open_device(device)?;
     read_smart_data(fd.as_raw_fd())
@@ -102,7 +116,10 @@ fn read_smart_data(fd: libc::c_int) -> Option<f64> {
         &mut sense,
     )?;
 
-    if outcome.status != 0 || outcome.host_status != 0 || outcome.driver_status != 0 {
+    if outcome.status != 0
+        || outcome.host_status != 0
+        || outcome.driver_status != 0
+    {
         return None;
     }
 
@@ -126,10 +143,33 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
 
     let mut sense = [0u8; SENSE_LENGTH];
 
-    sg_io(fd, &cdb, SG_DXFER_NONE, std::ptr::null_mut(), 0, &mut sense)?;
+    let outcome = sg_io(
+        fd,
+        &cdb,
+        SG_DXFER_NONE,
+        std::ptr::null_mut(),
+        0,
+        &mut sense,
+    )?;
+
+    // CHECK CONDITION 可能是请求 ATA 返回描述符的正常结果，
+    // 因此不能简单要求 status == 0。
+    // 但主机或驱动层发生错误时不能信任返回数据。
+    if outcome.host_status != 0 {
+        return None;
+    }
+
+    if outcome.status != 0 && outcome.status != 0x02 {
+        return None;
+    }
+
+    // 某些驱动会以 driver_status 报告 sense 信息。
+    // 具体语义依赖内核和控制器，后续还需硬件验证。
+    if outcome.driver_status != 0 && outcome.driver_status & 0x0F != 0x08 {
+        return None;
+    }
 
     let descriptor = ata_status_descriptor(&sense)?;
-    // ATA Status Return 描述符中 sector count 低字节是电源模式
     descriptor.get(3).copied()
 }
 
@@ -146,14 +186,16 @@ fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH]) -> Option<&[u8]> {
 
         if descriptor_type == 0x09 {
             let start = offset + 2;
-            let end = start + length;
+            let end = start.checked_add(length)?;
 
             if end <= SENSE_LENGTH {
                 return sense.get(start..end);
             }
+
+            return None;
         }
 
-        offset += 2 + length;
+        offset = offset.checked_add(2 + length)?;
     }
 
     None
@@ -217,7 +259,7 @@ fn sg_io(
     header.sbp = sense.as_mut_ptr() as *mut libc::c_void;
     header.timeout = 5000;
 
-    // SAFETY: header 字段完整且指针在 ioctl 调用期间有效
+    // SAFETY: header 字段完整，所有指针在 ioctl 调用期间有效。
     let result = unsafe { libc::ioctl(fd, SG_IO as _, &mut header) };
 
     if result < 0 {
@@ -234,13 +276,55 @@ fn sg_io(
 fn open_device(path: &Path) -> Option<OwnedFd> {
     let path = CString::new(path.as_os_str().to_str()?).ok()?;
 
-    // SAFETY: path 是合法的以 NUL 结尾的 C 字符串
+    // SAFETY: path 是合法的 NUL 结尾 C 字符串。
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
 
     if fd < 0 {
         None
     } else {
-        // SAFETY: fd 由 open 返回且有效
+        // SAFETY: fd 是 open 返回的有效文件描述符。
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_ata_device_names() {
+        assert!(is_ata("sda"));
+        assert!(is_ata("sdb"));
+        assert!(is_ata("hda"));
+        assert!(!is_ata("nvme0n1"));
+    }
+
+    #[test]
+    fn missing_device_is_unknown() {
+        let state = power_state(Path::new(
+            "/nonexistent-hs201p-test-device",
+        ));
+
+        assert_eq!(state, DiskPowerState::Unknown);
+    }
+
+    #[test]
+    fn ata_status_descriptor_parses_valid_sense() {
+        let mut sense = [0u8; SENSE_LENGTH];
+        sense[0] = 0x72;
+        sense[7] = 0x0E;
+        sense[8] = 0x09;
+        sense[9] = 0x0C;
+        sense[12] = 0x00;
+
+        let descriptor = ata_status_descriptor(&sense);
+        assert!(descriptor.is_some());
+        assert_eq!(descriptor.unwrap()[3], 0x00);
+    }
+
+    #[test]
+    fn invalid_sense_returns_none() {
+        let sense = [0u8; SENSE_LENGTH];
+        assert!(ata_status_descriptor(&sense).is_none());
     }
 }
