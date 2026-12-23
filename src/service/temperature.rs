@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn missing_temperature_is_detected() {
         let cpu: Option<f64> = None;
-        let disk = Some(35.0);
+        let disk: Option<f64> = Some(35.0);
 
         let result = match (cpu, disk) {
             (Some(c), Some(d)) if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 => {
