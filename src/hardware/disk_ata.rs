@@ -200,13 +200,7 @@ fn check_power_mode(fd: libc::c_int) -> Option<u8> {
     Some(descriptor[3])
 }
 
-fn ata_status_descriptor(
-    sense: &[u8; SENSE_LENGTH],
-    sense_len: usize,
-) -> Option<&[u8]> {
-    if sense_len < 8 || sense_len > SENSE_LENGTH {
-        return None;
-    }
+fn ata_status_descriptor(sense: &[u8; SENSE_LENGTH], sense_len: usize) -> Option<&[u8]> {
 
     let response_code = sense[0] & 0x7F;
 
@@ -372,10 +366,7 @@ mod tests {
     fn ata_sg_io_is_disabled() {
         assert!(!ALLOW_ATA_SG_IO);
 
-        assert_eq!(
-            power_state(Path::new("/dev/sda")),
-            DiskPowerState::Unknown
-        );
+        assert_eq!(power_state(Path::new("/dev/sda")), DiskPowerState::Unknown);
 
         assert_eq!(is_sleeping(Path::new("/dev/sda")), None);
         assert_eq!(read_smart_temperature(Path::new("/dev/sda")), None);
