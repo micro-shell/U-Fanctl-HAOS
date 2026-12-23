@@ -20,7 +20,7 @@ const RAMP_DOWN_PER_SEC: f64 = 5.0;
 const I2C_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 enum StartupOutcome {
-    Ready,
+    Ready(Option<i32>),
     NotInitialized,
     Cancelled,
 }
@@ -195,13 +195,18 @@ pub fn spawn(state: AppState, shutdown: CancellationToken) -> JoinHandle<()> {
 }
 
 async fn run(state: AppState, shutdown: CancellationToken) {
-    match startup_sequence(&state, &shutdown).await {
+    let startup_speed = match startup_sequence(&state, &shutdown).await {
         StartupOutcome::Cancelled => return,
-        StartupOutcome::Ready | StartupOutcome::NotInitialized => {}
-    }
-
+        StartupOutcome::Ready(speed) => speed,
+        StartupOutcome::NotInitialized => None,
+    };
+    
     let mut history = SpeedHistory::default();
     let mut governor = SpeedGovernor::new(MAX_SPEED);
+    
+    if let Some(speed) = startup_speed {
+        governor.commit(speed, Instant::now());
+    }
     let mut last_retry = Instant::now();
 
     loop {
@@ -318,8 +323,13 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
         return StartupOutcome::NotInitialized;
     }
 
+    let mut confirmed_speed = None;
+
     let result = set_speed(state, MAX_SPEED).await;
-    if result != FanWriteResult::Written {
+
+    if result == FanWriteResult::Written {
+        confirmed_speed = Some(MAX_SPEED);
+    } else {
         warn!(?result, "启动安全速度未确认写入");
     }
 
@@ -331,13 +341,17 @@ async fn startup_sequence(state: &AppState, shutdown: &CancellationToken) -> Sta
     let control = state.config.current().control.clone();
 
     if control.manual {
-        let result = set_speed(state, control.manual_speed).await;
-        if result != FanWriteResult::Written {
+        let target = control.manual_speed.clamp(MIN_SPEED, MAX_SPEED);
+        let result = set_speed(state, target).await;
+
+        if result == FanWriteResult::Written {
+            confirmed_speed = Some(target);
+        } else {
             warn!(?result, "启动手动速度未确认写入");
         }
     }
 
-    StartupOutcome::Ready
+    StartupOutcome::Ready(confirmed_speed)
 }
 
 async fn read_snapshot(state: &AppState) -> Option<Snapshot> {
@@ -511,5 +525,24 @@ mod tests {
         assert!(governor.primed);
         let retry = governor.propose(80, now + Duration::from_secs(2), false);
         assert_eq!(retry, Some(70));
+    }
+    
+    #[test]
+    fn startup_confirmed_speed_initializes_governor() {
+        let now = Instant::now();
+        let mut governor = SpeedGovernor::new(MAX_SPEED);
+    
+        governor.commit(70, now);
+    
+        assert_eq!(governor.last, 70);
+        assert!(governor.primed);
+        assert_eq!(governor.propose(70, now, false), None);
+    }
+    
+    #[test]
+    fn unconfirmed_startup_keeps_governor_unprimed() {
+        let governor = SpeedGovernor::new(MAX_SPEED);
+    
+        assert!(!governor.primed);
     }
 }
