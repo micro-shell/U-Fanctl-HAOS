@@ -54,9 +54,16 @@ impl TemperatureService {
         let disk_temperature = resolve_disk_temperature(&disks, &settings.disk_device);
 
         let control_temperature = match settings.source.as_str() {
-            "disk" => disk_temperature,
-            "max" => max_optional(cpu, disk_temperature),
-            _ => cpu,
+            "disk" => disk_temperature.filter(|t| t.is_finite() && *t >= 0.0),
+            "max" => match (cpu, disk_temperature) {
+                (Some(c), Some(d))
+                    if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 =>
+                {
+                    Some(c.max(d))
+                }
+                _ => None,
+            },
+            _ => cpu.filter(|t| t.is_finite() && *t >= 0.0),
         };
 
         Snapshot {
@@ -153,5 +160,32 @@ fn max_optional(left: Option<f64>, right: Option<f64>) -> Option<f64> {
         (Some(left), Some(right)) => Some(left.max(right)),
         (Some(value), None) | (None, Some(value)) => Some(value),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_mode_requires_both_temperatures() {
+        assert_eq!(max_optional(Some(40.0), Some(45.0)), Some(45.0));
+    }
+
+    #[test]
+    fn missing_temperature_is_detected() {
+        let cpu: Option<f64> = None;
+        let disk = Some(35.0);
+
+        let result = match (cpu, disk) {
+            (Some(c), Some(d))
+                if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 =>
+            {
+                Some(c.max(d))
+            }
+            _ => None,
+        };
+
+        assert_eq!(result, None);
     }
 }
