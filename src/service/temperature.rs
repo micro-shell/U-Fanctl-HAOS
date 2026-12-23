@@ -56,9 +56,7 @@ impl TemperatureService {
         let control_temperature = match settings.source.as_str() {
             "disk" => disk_temperature.filter(|t| t.is_finite() && *t >= 0.0),
             "max" => match (cpu, disk_temperature) {
-                (Some(c), Some(d))
-                    if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 =>
-                {
+                (Some(c), Some(d)) if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 => {
                     Some(c.max(d))
                 }
                 _ => None,
@@ -178,9 +176,7 @@ mod tests {
         let disk = Some(35.0);
 
         let result = match (cpu, disk) {
-            (Some(c), Some(d))
-                if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 =>
-            {
+            (Some(c), Some(d)) if c.is_finite() && d.is_finite() && c >= 0.0 && d >= 0.0 => {
                 Some(c.max(d))
             }
             _ => None,
