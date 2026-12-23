@@ -23,6 +23,11 @@ jobs:
         with:
           components: rustfmt
 
+      - name: Verify hardware safety locks
+        run: |
+          grep -Eq 'const ALLOW_HARDWARE_WRITES: bool = false;' src/hardware/fan_i2c.rs
+          grep -Eq 'const ALLOW_ATA_SG_IO: bool = false;' src/hardware/disk_ata.rs
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
