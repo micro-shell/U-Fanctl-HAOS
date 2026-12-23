@@ -371,4 +371,107 @@ mod tests {
             DiskTemperatureStatus::Unavailable
         );
     }
+
+    use std::sync::Mutex as StdMutex;
+
+    struct RecoveryCpu {
+        value: StdMutex<Option<f64>>,
+    }
+
+    impl CpuSensor for RecoveryCpu {
+        fn read(&self) -> Option<f64> {
+            *self.value.lock().unwrap()
+        }
+    }
+
+    struct RecoveryDisk {
+        status: StdMutex<DiskTemperatureStatus>,
+    }
+
+    impl DiskSensor for RecoveryDisk {
+        fn list_devices(&self) -> Vec<DiskDevice> {
+            vec![DiskDevice {
+                name: "sda".to_string(),
+                device: "/dev/sda".to_string(),
+                model: "Mock Disk".to_string(),
+                serial: "MOCK".to_string(),
+                size_bytes: 1000,
+            }]
+        }
+
+        fn read_temperatures(
+            &self,
+            devices: &[DiskDevice],
+        ) -> HashMap<String, f64> {
+            let status = *self.status.lock().unwrap();
+
+            devices
+                .iter()
+                .filter_map(|device| {
+                    status
+                        .temperature()
+                        .map(|value| (device.device.clone(), value))
+                })
+                .collect()
+        }
+
+        fn read_statuses(
+            &self,
+            devices: &[DiskDevice],
+        ) -> HashMap<String, DiskTemperatureStatus> {
+            let status = *self.status.lock().unwrap();
+
+            devices
+                .iter()
+                .map(|device| (device.device.clone(), status))
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn temperature_service_recovers_without_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigStore::open(directory.path().join("config.json")).unwrap(),
+        );
+
+        config
+            .update(|current| {
+                let mut next = current.clone();
+                next.temperature.source = "max".to_string();
+                next.temperature.disk_device = "/dev/sda".to_string();
+                next
+            })
+            .await
+            .unwrap();
+
+        let cpu = Arc::new(RecoveryCpu {
+            value: StdMutex::new(Some(40.0)),
+        });
+
+        let disk = Arc::new(RecoveryDisk {
+            status: StdMutex::new(DiskTemperatureStatus::Sleeping),
+        });
+
+        let service = TemperatureService::with_cache_policy(
+            config,
+            cpu.clone(),
+            disk.clone(),
+            CachePolicy {
+                cpu: Duration::ZERO,
+                disk: Duration::ZERO,
+            },
+        );
+
+        assert_eq!(service.read().control_temperature, 40.0);
+
+        *disk.status.lock().unwrap() = DiskTemperatureStatus::Unavailable;
+        assert_eq!(service.read().control_temperature, -1.0);
+
+        *disk.status.lock().unwrap() = DiskTemperatureStatus::Valid(45.0);
+        assert_eq!(service.read().control_temperature, 45.0);
+
+        *cpu.value.lock().unwrap() = None;
+        assert_eq!(service.read().control_temperature, -1.0);
+    }
 }
