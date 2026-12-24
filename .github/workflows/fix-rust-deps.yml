@@ -1,0 +1,59 @@
+name: Fix Rust dependencies and formatting
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Add reqwest dependency
+        run: |
+          cargo add reqwest@0.12 \
+            --no-default-features \
+            --features json,rustls-tls
+
+      - name: Format Rust code
+        run: cargo fmt --all
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify compilation
+        run: cargo check
+
+      - name: Verify tests
+        run: cargo test
+
+      - name: Commit fixes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock src/
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
+          git commit -m \
+            "fix: add reqwest and format HA temperature integration"
+
+          git push origin HEAD:main
