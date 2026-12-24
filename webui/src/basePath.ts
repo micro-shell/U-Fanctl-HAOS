@@ -1,2 +1,9 @@
-// 统一网关挂载前缀；直接访问端口时为空
-export const basePath = window.location.pathname.startsWith("/app/u-fanctl") ? "/app/u-fanctl" : "";
+// The browser sees the external Ingress prefix; Supervisor strips it before forwarding.
+function resolveBasePath(): string {
+  const path = window.location.pathname;
+  const ingress = path.match(/^\/api\/hassio_ingress\/[^/]+(?=\/|$)/);
+  if (ingress) return ingress[0];
+  if (path === "/app/u-fanctl" || path.startsWith("/app/u-fanctl/")) return "/app/u-fanctl";
+  return "";
+}
+export const basePath = resolveBasePath();
