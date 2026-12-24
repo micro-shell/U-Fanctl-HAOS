@@ -5,6 +5,7 @@ pub mod disk_nvme;
 pub mod disk_sysfs;
 pub mod fan_i2c;
 pub mod smart_data;
+pub mod ha_disk_temperature;
 
 use std::collections::HashMap;
 use std::path::Path;
